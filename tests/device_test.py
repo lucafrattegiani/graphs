@@ -96,11 +96,11 @@ def test_hungarian_coupling_output_device(input_device, output_device):
 @pytest.mark.parametrize("input_device, output_device", DEVICE_PAIRS)
 def test_prepare_graphs_device(input_device, output_device):
     """Filtered tensors and original node indices follow the selected device."""
-    from graphtools.utils.preprocessing import prepare_graphs
+    from graphtools.utils.preprocessing import prepare_graph_fgw
     graph = example_graph(device=input_device)
     graph.C = torch.eye(4, device=input_device)
     graph.h = torch.tensor([0., .25, .75, 0.], device=input_device)
-    result = prepare_graphs(graph, device=output_device, dtype=torch.float64)
+    result = prepare_graph_fgw(graph, device=output_device, dtype=torch.float64)
     expected = torch.device(input_device if output_device is None else output_device).type
     assert all(value.device.type == expected for value in result.values() if isinstance(value, torch.Tensor))
     assert result["h"].dtype == torch.float64

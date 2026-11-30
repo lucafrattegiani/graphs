@@ -9,3 +9,5 @@ from ._validity.execution import (
     _validate_size,
     _class_probabilities,
 )
+
+from ._validity.flow_matching import _validate_endpoints

@@ -32,5 +32,5 @@ from ._metrics.spectral import spectral_decomposition, spectral_embedding, spect
 #UTILITIES
 #--------------------------------------------------
 from .utils.measures import gini_index
-from .utils.matrices import adjacency_matrix, laplacian_matrix, random_walk_matrix, inverse_shortest_path_matrix, jaccard_similarity_matrix
+from .utils.matrices import edge_feature_tensor, adjacency_matrix, laplacian_matrix, random_walk_matrix, inverse_shortest_path_matrix, jaccard_similarity_matrix
 from .plotting import plot_heatmap, plot_elbow, plot_node_alignment

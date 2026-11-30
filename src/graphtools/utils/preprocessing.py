@@ -1,4 +1,4 @@
-"""Graph tensor preparation shared by optimal transport functions."""
+"""Graph preprocessing and tensor preparation."""
 
 from collections.abc import Sequence
 
@@ -8,7 +8,7 @@ from torch_geometric.data import Data
 from ..validity import _graph_device, _floating_dtype
 
 
-def prepare_graphs(graph: Data, alpha: float = 0.5, *,
+def prepare_graph_fgw(graph: Data, alpha: float = 0.5, *,
                    device: torch.device | str | None = None,
                    dtype: torch.dtype | None = None) -> dict:
     """
@@ -105,7 +105,7 @@ def prepare_graphs(graph: Data, alpha: float = 0.5, *,
             "num_nodes": n}
 
 
-def prepare_batches(batch: Sequence[Data], alpha: float, *,
+def prepare_graphs_fgw(batch: Sequence[Data], alpha: float, *,
                     device: torch.device | str, dtype: torch.dtype) -> dict[int, dict]:
     """
     Prepares graphs and groups them by their number of positive-mass nodes.
@@ -114,7 +114,7 @@ def prepare_batches(batch: Sequence[Data], alpha: float, *,
     ----------
     batch : Sequence[torch_geometric.data.Data]
         Nonempty graph sequence. Original node counts may differ. Attributes
-        are validated and zero-mass nodes filtered by prepare_graphs.
+        are validated and zero-mass nodes filtered by prepare_graph_fgw.
     alpha : float
         FGW structural weight in [0, 1]. At zero, h is ignored and all
         original nodes retain uniform mass. At one, features are not used.
@@ -140,7 +140,7 @@ def prepare_batches(batch: Sequence[Data], alpha: float, *,
     groups = {}
     feature_width = None # Test on eventually mismatching feature dimensions
     for index, graph in enumerate(batch):
-        prepared = prepare_graphs(graph, alpha, device=device, dtype=dtype)
+        prepared = prepare_graph_fgw(graph, alpha, device=device, dtype=dtype)
         if alpha < 1: # Check feature dimension consistency across all graphs
             width = prepared["x"].shape[1]
             if feature_width is not None and width != feature_width:
@@ -164,3 +164,103 @@ def prepare_batches(batch: Sequence[Data], alpha: float, *,
         for name in ("active_nodes", "removed_nodes", "num_nodes"):
             group[name] = [graph[name] for graph in graphs]
     return groups
+
+
+def interpolate_missing_edge_states(graph: Data, method: str | torch.Tensor | None = None, device: torch.device | str | None = None) -> Data:
+    """
+    Fill missing edge states, including absent self-loops, with the same policy.
+
+    Parameters
+    ----------
+    graph : torch_geometric.data.Data
+        Graph to process. Must have ``num_nodes``, ``edge_index``, ``edge_attr``, ``missing_edge_index`` and  ``missing_edge_attr`` attributes.
+        If either ``missing_edge_index`` or ``missing_edge_attr`` is missing, an interpolation policicy is required.
+    method : str | torch.Tensor | None, default = None
+        Missing-edge policy. If None, the graph must already have ``missing_edge_index`` and ``missing_edge_attr`` attributes.
+        If "discrete", a new feature channel is added to ``edge_attr`` and ``missing_edge_attr`` to indicate missing edges.
+        If "zero", missing edges are filled with zeros.
+        If a tensor, it is used to fill missing edges with the same feature vector. The tensor must have shape [edge_dim].
+    device : torch.device | str | None, default = None
+        Device to place the output graph on. If None, the device of the input graph is used.
+
+    Returns
+    -------
+    torch_geometric.data.Data
+        New graph with attributes ``num_nodes``, ``edge_index``, ``edge_attr`, ``missing_edge_index``, and ``missing_edge_attr``.
+        The missing edges are filled according to the specified policy. The output graph is placed on the specified device.
+    """
+    # Sanity checks
+    if not isinstance(method, torch.Tensor):
+        if method not in (None, "discrete", "zero"):
+            raise ValueError("method must be None, 'discrete', 'zero', or a tensor")
+
+    # Extract graph attributes
+    edges = getattr(graph, "edge_index", None)
+    features = getattr(graph, "edge_attr", None)
+    n = graph.num_nodes
+    missing_index = getattr(graph, "missing_edge_index", None)
+    missing_attr = getattr(graph, "missing_edge_attr", None)
+
+    # Check for completeness of missing edge attributes
+    complete = missing_index is not None and missing_attr is not None
+    if not complete and method is None:
+        raise ValueError("Both missing_edge_index and missing_edge_attr are required")
+    consumed = ("edge_index", "edge_attr")
+    if complete:
+        consumed += ("missing_edge_index", "missing_edge_attr")
+
+    # Extract information from existing attributes
+    device = _graph_device(graph, device, attributes=consumed)
+    edges = edges.to(device)
+    features = features.to(device)
+    if isinstance(method, torch.Tensor) and method.shape != (features.shape[1],):
+        raise ValueError("fill tensor must have shape [edge_dim]")
+    if complete:
+        return Data(num_nodes=n, edge_index=edges, edge_attr=features,
+                    missing_edge_index=missing_index.to(device), missing_edge_attr=missing_attr.to(device))
+    if ((edges < 0) | (edges >= n)).any():
+        raise ValueError("edge_index must contain valid node indices")
+
+    # Interpolation of missing edges
+    pairs = edges.sort(dim=0).values
+    candidates = torch.triu_indices(n, n, offset=0, device=device)
+    missing_index = candidates[:, ~torch.isin(candidates[0] * n + candidates[1], pairs[0] * n + pairs[1])]
+    count = missing_index.shape[1]
+    if isinstance(method, torch.Tensor):
+        fill = method.to(device)
+        common_dtype = torch.promote_types(features.dtype, fill.dtype)
+        features = features.to(common_dtype)
+        missing_attr = fill.to(common_dtype).expand(count, -1).clone()
+    elif method == "discrete":
+        features = torch.cat((features, features.new_zeros((features.shape[0], 1))), dim=1)
+        missing_attr = features.new_zeros((count, features.shape[1]))
+        missing_attr[:, -1] = 1
+    else:
+        missing_attr = features.new_zeros((count, features.shape[1]))
+    return Data(num_nodes=n, edge_index=edges, edge_attr=features,
+                missing_edge_index=missing_index, missing_edge_attr=missing_attr)
+
+
+def broadcast_time(t, reference):
+    """
+    Broadcasts a time tensor to match the shape of a reference tensor.
+
+    Parameters
+    ----------
+    t : float or torch.Tensor
+        The time tensor to broadcast. Can be a scalar or a tensor of shape [B].
+    reference : torch.Tensor
+        The reference tensor whose shape will be used for broadcasting.
+
+    Returns
+    -------
+    torch.Tensor
+        The broadcasted time tensor with the same shape as the reference tensor.
+    """
+    time = torch.as_tensor(t, device=reference.device, dtype=reference.dtype)
+    if time.ndim == 0:
+        return time
+    if time.ndim != 1 or reference.ndim == 0 or time.shape[0] != reference.shape[0]:
+        raise ValueError("t must be scalar or have shape [batch_size] matching the first endpoint axis")
+    # Broadcast one time per graph across every feature and node axis.
+    return time.reshape((-1,) + (1,) * (reference.ndim - 1))

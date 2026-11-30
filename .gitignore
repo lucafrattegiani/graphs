@@ -9,3 +9,7 @@ Icon?
 
 # Notebooks
 .ipynb_checkpoints/
+efficiency/
+
+# Local editor settings
+.vscode/

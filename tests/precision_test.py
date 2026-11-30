@@ -475,13 +475,13 @@ def test_hungarian_coupling_node_masses(alpha, expected):
 @pytest.mark.parametrize("sparse", [False, True])
 def test_prepare_graphs_support_and_plan_indices(sparse):
     """Filtering preserves original costs and lets a node plan regain its indices."""
-    from graphtools.utils.preprocessing import prepare_graphs
+    from graphtools.utils.preprocessing import prepare_graph_fgw
     # The zero-mass middle node still contributes to the original path distance.
     C = torch.tensor([[0., 1., 2.], [1., 0., 1.], [2., 1., 0.]])
     graph = Data(num_nodes=3, C=C.to_sparse() if sparse else C,
                  x=torch.tensor([[10.], [20.], [30.]]),
                  h=torch.tensor([0.25, 0., 0.75]))
-    prepared = prepare_graphs(graph)
+    prepared = prepare_graph_fgw(graph)
     assert prepared["active_nodes"].tolist() == [0, 2]
     assert prepared["removed_nodes"].tolist() == [1]
     torch.testing.assert_close(prepared["C"], torch.tensor([[0., 2.], [2., 0.]]))
@@ -496,7 +496,7 @@ def test_prepare_graphs_support_and_plan_indices(sparse):
 @pytest.mark.parametrize("alpha", [0., 1.])
 def test_prepare_graphs_endpoint_attributes(alpha):
     """Alpha zero ignores h/C; alpha one ignores x and preserves tiny positive masses."""
-    from graphtools.utils.preprocessing import prepare_graphs
+    from graphtools.utils.preprocessing import prepare_graph_fgw
     graph = Data(num_nodes=3)
     if alpha == 0:
         graph.x = torch.ones(3, 1)
@@ -506,7 +506,7 @@ def test_prepare_graphs_endpoint_attributes(alpha):
         graph.C = torch.eye(3, dtype=torch.float64)
         graph.h = torch.tensor([1e-12, 0., 1. - 1e-12], dtype=torch.float64)
         graph.x = torch.tensor([float("nan")])
-    result = prepare_graphs(graph, alpha)
+    result = prepare_graph_fgw(graph, alpha)
     if alpha == 0:
         assert result["removed_nodes"].numel() == 0
         torch.testing.assert_close(result["h"], torch.full((3,), 1 / 3))
@@ -520,10 +520,10 @@ def test_prepare_graphs_endpoint_attributes(alpha):
 @pytest.mark.parametrize("h", [[0., 0.], [-0.1, 1.1], [0.2, 0.2], [float("nan"), 1.]])
 def test_prepare_graphs_invalid_masses(h):
     """An invalid histogram is rejected rather than silently normalized or filtered."""
-    from graphtools.utils.preprocessing import prepare_graphs
+    from graphtools.utils.preprocessing import prepare_graph_fgw
     graph = Data(num_nodes=2, C=torch.eye(2), h=torch.tensor(h))
     with pytest.raises(ValueError, match="masses"):
-        prepare_graphs(graph, alpha=1)
+        prepare_graph_fgw(graph, alpha=1)
 
 
 @pytest.mark.parametrize("alpha", [0., .5, 1.])
@@ -564,10 +564,10 @@ def test_hungarian_variable_sizes_match_independent_pairs(alpha, pair_batch_size
 
 def test_prepare_batches_groups_by_support():
     """Grouping follows retained nodes, while preserving graph and node indices."""
-    from graphtools.utils.preprocessing import prepare_batches
+    from graphtools.utils.preprocessing import prepare_graphs_fgw
     from .utils import variable_coupling_batches
     first, _ = variable_coupling_batches()
-    groups = prepare_batches(first, .5, device="cpu", dtype=torch.float64)
+    groups = prepare_graphs_fgw(first, .5, device="cpu", dtype=torch.float64)
     assert set(groups) == {1, 2}
     assert groups[2]["indices"].tolist() == [0, 1]
     assert groups[1]["indices"].tolist() == [2]

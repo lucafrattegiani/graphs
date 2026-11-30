@@ -88,12 +88,12 @@ def test_hungarian_coupling_preserves_inputs(input_device, alpha):
 
 def test_prepare_graphs_preserves_original_graph():
     """Support filtering leaves original attributes, numbering and gradient flags intact."""
-    from graphtools.utils.preprocessing import prepare_graphs
+    from graphtools.utils.preprocessing import prepare_graph_fgw
     graph = example_graph()
     graph.C = torch.eye(4)
     graph.h = torch.tensor([0., .25, .75, 0.])
     graph.x.requires_grad_(True)
     before = snapshot(graph)
-    result = prepare_graphs(graph, dtype=torch.float64)
+    result = prepare_graph_fgw(graph, dtype=torch.float64)
     assert result["removed_nodes"].tolist() == [0, 3]
     assert_graph_unchanged(graph, before)

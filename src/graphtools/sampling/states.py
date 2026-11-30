@@ -9,12 +9,12 @@ from ..validity import _validate_size, _class_probabilities
 def hard_state(n: int, K: int, device: torch.device | str = "cpu", one_hot: bool = True,
                p: list[float] | torch.Tensor = []) -> torch.Tensor:
     """
-    Sample one discrete state for each node among K possible classes with specified probabilities.
+    Sample n independent discrete hard features among K possible classes with specified probabilities.
 
     Parameters
     ----------
     n : int
-        Number of nodes.
+        Number of independent samples to generate.
     K : int
         Number of possible classes.
     device : torch.device | str, default = "cpu"
@@ -38,78 +38,114 @@ def hard_state(n: int, K: int, device: torch.device | str = "cpu", one_hot: bool
 
     probabilities = _class_probabilities(K, p, device)
     x = torch.multinomial(probabilities, num_samples = n, replacement = True).unsqueeze(1)
-    if one_hot:
+    if one_hot:# Eventually one-hot-encode features
         x = F.one_hot(x.squeeze(1), num_classes = K).to(torch.float)
 
     return x
 
 
-def soft_state(n: int, K: int, device: torch.device | str = "cpu", p: list[float] | torch.Tensor = []) -> torch.Tensor:
+def soft_state(n: int, K: int, device: torch.device | str = "cpu",
+               concentration: list[float] | torch.Tensor | None = None) -> torch.Tensor:
     """
-    Sample a categorical probability distribution for each node.
+    Sample n independent feature vectors from a Dirichlet distribution.
 
     Parameters
     ----------
     n : int
-        Number of nodes.
+        Number of independent samples to generate.
     K : int
         Number of possible classes.
     device : torch.device | str, default = "cpu"
         Device on which to generate the states.
-    p : list[float] | torch.Tensor, default = []
-        Probabilities of the ``K`` classes. If empty, all classes have equal
-        probability.
+    concentration : list[float] | torch.Tensor | None, default = None
+        Vector of K finite, strictly positive concentration parameters.
+        None gives a uniform distribution on the simplex.
 
     Returns
     -------
     torch.Tensor
-        Soft states with shape ``[n, K]`` whose rows sum to one.
+        Soft states with shape [n, K] whose rows sum to one.
     """
     _validate_size(n, "n")
     _validate_size(K, "K")
+    if concentration is None:
+        concentration = torch.ones(K, device=device)
+    else:
+        concentration = torch.as_tensor(concentration, dtype=torch.float, device=device)
+    if concentration.ndim != 1 or concentration.numel() != K:
+        raise ValueError("concentration must be a vector of length K")
+    if not torch.isfinite(concentration).all() or (concentration <= 0).any():
+        raise ValueError("concentration must contain finite, strictly positive values")
 
-    probabilities = _class_probabilities(K, p, device)
-    x = torch.rand(n, K, device = device) * probabilities
-    x = x / x.sum(dim = 1, keepdim = True) #Normalize to get a probability distribution
-
-    return x
+    return torch.distributions.Dirichlet(concentration).sample((n,))
 
 
-def continuous_state(n: int, d: int, device: torch.device | str = "cpu") -> torch.Tensor:
+def continuous_state(n: int, d: int, device: torch.device | str = "cpu",
+                     mean: int | float | torch.Tensor | None = None,
+                     variance: int | float | torch.Tensor | None = None) -> torch.Tensor:
     """
-    Sample continuous node features from a standard normal distribution.
+    Sample n independent Gaussian feature vectors, optionally correlated.
 
     Parameters
     ----------
     n : int
-        Number of nodes.
+        Number of independent samples to generate.
     d : int
-        Number of features for each node.
+        Number of features per sample.
     device : torch.device | str, default = "cpu"
         Device on which to generate the states.
+    mean : int | float | torch.Tensor | None, default = None
+        Finite scalar or vector of length d. None defaults to zero.
+    variance : int | float | torch.Tensor | None, default = None
+        Scalar variance (number or zero-dimensional tensor), or a Torch
+        covariance matrix of shape [d, d]. A scalar gives independent
+        components with the same variance and may be zero. Matrices must be finite, symmetric
+        and positive definite; off-diagonal entries encode covariances.
+        None defaults to unit variances. This is not standard deviation.
 
     Returns
     -------
     torch.Tensor
-        Continuous states with shape ``[n, d]``.
+        Continuous states with shape [n, d]. When both parameters are None,
+        sampling is exactly torch.randn(n, d).
     """
     _validate_size(n, "n")
     _validate_size(d, "d")
 
-    x = torch.randn(n, d, device = device)
+    for name, value in (("mean", mean), ("variance", variance)):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float, torch.Tensor))):
+            raise TypeError(f"{name} must be a number, a torch.Tensor, or None")
+        if isinstance(value, torch.Tensor):
+            allowed_shapes = ((), (d,)) if name == "mean" else ((), (d, d))
+            if tuple(value.shape) not in allowed_shapes:
+                raise ValueError(f"{name} tensor must have one of these shapes: {allowed_shapes}")
 
+    mean = None if mean is None else torch.as_tensor(mean, dtype=torch.float, device=device)
+    variance = None if variance is None else torch.as_tensor(variance, dtype=torch.float, device=device)
+    if variance is not None and variance.ndim == 2:
+        location = variance.new_zeros(d) if mean is None else mean.expand(d)
+        distribution = torch.distributions.MultivariateNormal(
+            loc=location, covariance_matrix=variance, validate_args=True,
+        )
+        return distribution.sample((n,))
+
+    x = torch.randn(n, d, device=device)
+    if variance is not None:
+        x = x * variance.sqrt()
+    if mean is not None:
+        x = x + mean
     return x
 
 
 def sample_states(n: int, state_type: str, device: torch.device | str = "cpu",
                   **kwargs) -> torch.Tensor:
     """
-    Sample one state for each node using the selected state generator.
+    Sample independent feature vectors using the selected state generator.
 
     Parameters
     ----------
     n : int
-        Number of nodes.
+        Number of independent samples to generate.
     state_type : str
         State generator to use. It can be ``"hard"``, ``"soft"``, or
         ``"continuous"``.
@@ -117,13 +153,14 @@ def sample_states(n: int, state_type: str, device: torch.device | str = "cpu",
         Device on which to generate the states.
     **kwargs
         Additional arguments accepted by the selected state generator. For
-        example, ``K``, ``one_hot``, and ``p`` for discrete states, or ``d``
+        example, ``K``, ``one_hot``, and ``p`` for hard states; ``K`` and
+        ``concentration`` for soft states; ``d``, ``mean``, and ``variance``
         for continuous states.
 
     Returns
     -------
     torch.Tensor
-        Tensor containing the state associated with each node.
+        Tensor of shape [n, n_features] containing the sampled states.
 
     Raises
     ------
