@@ -5,6 +5,7 @@ PyTorch and PyTorch Geometric based package for:
 - Network analysis ([graph metrics example](notebooks/graph_metrics.ipynb))
 - Graph construction ([graph building example](notebooks/graph_building.ipynb))
 - Graph's optimal transport ([graph ot example](notebooks/graph_ot.ipynb))
+- Flow matching on graphs ([graph flow matching example](notebooks/graph_flow_matching.ipynb))
 
 ## Dependency management
 

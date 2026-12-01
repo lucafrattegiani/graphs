@@ -49,13 +49,16 @@ class GraphFlow:
     num_layers : int, default = 3
         Number of edge-aware attention layers.
     mlp_kwargs : dict or None
-        Per-component MLP settings accepted by GraphVelocityField.
+        Per-component MLP settings accepted by GraphVelocityField, including
+        activation-only settings for node_head, edge_head and adjacency_head.
     device : torch.device or str, default = "cpu"
         Device used for the model parameters.
     dtype : torch.dtype, default = torch.float32
         Floating-point parameter dtype.
     optimizer : str, default = "adam"
         Selected optimizer {adam, adamw, sgd, rmsprop or adagrad}. Optimizer kwargs can be specified in fit().
+    outputprocessing : dict or None
+        Structural projections for predicted velocities
 
     Attributes
     ----------
@@ -77,7 +80,8 @@ class GraphFlow:
                  num_layers: int = 3, mlp_kwargs: dict | None = None,
                  device: torch.device | str = "cpu",
                  dtype: torch.dtype = torch.float32,
-                 optimizer: str = "adam"):
+                 optimizer: str = "adam",
+                 outputprocessing: dict | None = None):
 
         # Sanity checks on specified type
         if not isinstance(dtype, torch.dtype) or not dtype.is_floating_point:
@@ -90,6 +94,7 @@ class GraphFlow:
             "hidden_dim": hidden_dim,
             "num_layers": num_layers,
             "mlp_kwargs": mlp_kwargs,
+            "outputprocessing": outputprocessing,
         })
 
         # Initialize the model for the field approximation
@@ -352,7 +357,14 @@ class GraphFlow:
         flow = cls(**checkpoint["model_config"], device=device,
                    optimizer=optimizer_config["name"],
                    dtype=checkpoint["dtype"] if dtype is None else dtype)
-        flow.model.load_state_dict(checkpoint["model_state_dict"])
+        # Older checkpoints stored output heads as Linear, rather than Sequential.
+        state_dict = dict(checkpoint["model_state_dict"])
+        for head in ("node_head", "edge_head", "adjacency_head"):
+            for parameter in ("weight", "bias"):
+                old_key = f"{head}.{parameter}"
+                if old_key in state_dict:
+                    state_dict[f"{head}.0.{parameter}"] = state_dict.pop(old_key)
+        flow.model.load_state_dict(state_dict)
         state = checkpoint.get("optimizer_state_dict")
         if state is not None:
             flow.optimizer = _rebuild_optimizer(type(flow.optimizer), flow.model, state["param_groups"])

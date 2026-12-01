@@ -1,51 +1,62 @@
 """Time-conditioned graph velocity predictor."""
 
 import math
+from copy import deepcopy
 
 import torch
 from torch import nn
 
 from ..validity import _validate_size
+from .outprocessing import process_output
 
 #--------------------------------------------------
 #SUB-MODULES ARCHITECTURES
 #--------------------------------------------------
 
 def mlp(input_dim: int, output_dim: int, hidden_dims: list[int],
-              activation: str = "silu") -> nn.Sequential:
+        activation: list[str] | str | None = None) -> nn.Sequential:
     """
-    Build an MLP with a specified activation function. The non-linearity is omitted in the last layer.
-    
+    Build an MLP with configurable activation functions for each layer.
+
     Parameters
     ----------
-    input_dim : int
-        The input feature dimension.
-    output_dim : int
-        The output feature dimension.
+    input_dim, output_dim : int
+        Input and output widths.
     hidden_dims : list[int]
-        A list of integers specifying the hidden layer dimensions.
-    activation : str, optional
-        The activation function to use. Supported values are "silu", "relu", "gelu", and "tanh". Default is "silu".
+        Width of each hidden layer; [] creates a single linear projection.
+    activation : list[str], str or None, default = None
+        One entry per linear layer, including the output: len(hidden_dims) + 1.
+        Choices are "linear", "silu", "relu", "gelu", "tanh" and "sigmoid".
+        None generates SiLU for hidden layers and a linear output.
 
     Returns
     -------
     nn.Sequential
-        A sequential model representing the MLP with the specified architecture.
+        Linear layers followed by the corresponding non-linearities.
     """
-    # Validate activation function and hidden dimensions
-    activations = {"silu": nn.SiLU, "relu": nn.ReLU, "gelu": nn.GELU, "tanh": nn.Tanh}
-    if activation not in activations:
-        raise ValueError(f"Unsupported activation {activation!r}; choose from {tuple(activations)}")
+    # Selectable activation functions
+    activations = {"silu": nn.SiLU, "relu": nn.ReLU, "gelu": nn.GELU,
+                   "tanh": nn.Tanh, "sigmoid": nn.Sigmoid}
     for width in hidden_dims:
         _validate_size(width, "hidden dimension")
-    
-    # Build MLP without non-linearity in the last layer
-    dimensions = [input_dim, *hidden_dims, output_dim] # Specify each layer dimensionality
+
+    # Default activation : SiLU for hidden layers, linear for output layer
+    if activation is None: # No activation specified
+        activation = ["silu"] * len(hidden_dims) + ["linear"]
+    elif isinstance(activation, str): # Single activation specified for all layers
+        activation = [activation] * len(hidden_dims) + ["linear"]
+    if len(activation) != len(hidden_dims) + 1:
+        raise ValueError("activation must contain one entry per linear layer, including the output")
+
+    dimensions = [input_dim, *hidden_dims, output_dim] # Input-output dimensions for each layer
     layers = []
-    for index, (start, end) in enumerate(zip(dimensions[:-1], dimensions[1:])): # loop over each hidden layer (exclude input and output layers)
-        layers.append(nn.Linear(start, end)) # Linear transformation from the prevoius layer to the current layer
-        if index < len(dimensions) - 2: # If we are still between hidden layers
-            layers.append(activations[activation]()) # Add the non-linearity
+    for start, end, name in zip(dimensions[:-1], dimensions[1:], activation):
+        if name != "linear" and name not in activations:
+            raise ValueError(f"Unsupported activation {name!r}; choose linear or {tuple(activations)}")
+        layers.append(nn.Linear(start, end)) # Insert a linear layer
+        if name != "linear":
+            layers.append(activations[name]()) # Inster the corresponding non-linearity
+
     return nn.Sequential(*layers)
 
 #--------------------------------------------------
@@ -200,18 +211,34 @@ class GraphVelocityField(nn.Module):
         Each sub-module can have its own activation function which can be specified as in the following example:
 
         mlp_kwargs = {
-            "time": {"hidden_dims": [hidden_dim], "activation": "silu"},
-            "node_encoder": {"hidden_dims": [hidden_dim], "activation": "silu"},
-            "edge_encoder": {"hidden_dims": [hidden_dim], "activation": "silu"},
-            "edge_transform": {"hidden_dims": [hidden_dim], "activation": "silu"},
-            "message": {"hidden_dims": [2 * hidden_dim], "activation": "silu"},
-            "node_update": {"hidden_dims": [hidden_dim], "activation": "silu"},
-            "edge_update": {"hidden_dims": [hidden_dim], "activation": "silu"},
+            "time": {"hidden_dims": [hidden_dim], "activation": ["silu", "linear"]},
+            "node_encoder": {"hidden_dims": [hidden_dim], "activation": ["silu", "linear"]},
+            "edge_encoder": {"hidden_dims": [hidden_dim], "activation": ["silu", "linear"]},
+            "edge_transform": {"hidden_dims": [hidden_dim], "activation": ["silu", "linear"]},
+            "message": {"hidden_dims": [2 * hidden_dim], "activation": ["silu", "linear"]},
+            "node_update": {"hidden_dims": [hidden_dim], "activation": ["silu", "linear"]},
+            "edge_update": {"hidden_dims": [hidden_dim], "activation": ["silu", "linear"]},
+            "node_head": {"activation": ["linear"]},
+            "edge_head": {"activation": ["tanh"]},
+            "adjacency_head": {"activation": ["linear"]},
         }
+        Output heads have fixed widths H -> node_dim, H -> edge_dim and H -> 1,
+        with no hidden layers. Only their activation can be configured; it is
+        applied after the projection and before structural output processing.
+        Omitting activation uses SiLU for hidden layers and a linear output.
+        Explicit lists must contain one entry per linear layer, including output.
+    outputprocessing : dict or None
+        Output projections by component, applied after the velocity heads.
+        Options are can be specified as a list of strings among the following options:
+            - "symmetric": symmetrize along the last two axes.
+            - "antisymmetric": antisymmetrize along the last two axes.
+            - "zero_sum": center each vector along the last axis.
+            - None: no processing.
     """
 
     def __init__(self, node_dim: int, edge_dim: int, hidden_dim: int = 64,
-                 num_layers: int = 3, mlp_kwargs: dict | None = None):
+                 num_layers: int = 3, mlp_kwargs: dict | None = None,
+                 outputprocessing: dict | None = None):
         super().__init__()
 
         # Sanity checks on input dimensions
@@ -220,6 +247,7 @@ class GraphVelocityField(nn.Module):
             _validate_size(value, name)
         self.node_dim = node_dim # Node feature dimension
         self.edge_dim = edge_dim # Edge feature dimension
+        self.outputprocessing = deepcopy(outputprocessing)
 
         # Configuration for MLP sub-modules
         config = { # Set default status -> 1 hidden layer with hidden_dim width (can be overwritten by user-specified mlp_kwargs)
@@ -230,12 +258,20 @@ class GraphVelocityField(nn.Module):
             "message": {"hidden_dims": [2 * hidden_dim]},
             "node_update": {"hidden_dims": [hidden_dim]},
             "edge_update": {"hidden_dims": [hidden_dim]},
+            "node_head": {"activation": ["linear"]},
+            "edge_head": {"activation": ["linear"]},
+            "adjacency_head": {"activation": ["linear"]},
         }
 
         # Add/replace user-specified configurations for MLP sub-modules, if provided
         for name, options in (mlp_kwargs or {}).items():
             if name not in config: # Signal non-existing MLP component
                 raise ValueError(f"Unknown MLP component {name!r}")
+            if name in ("node_head", "edge_head", "adjacency_head") and options.keys() - {"activation"}:
+                raise ValueError(f"{name} only accepts activation; projection dimensions are fixed")
+            # Accept previous single-string head settings as a one-entry list.
+            if name in ("node_head", "edge_head", "adjacency_head") and isinstance(options.get("activation"), str):
+                options = {**options, "activation": [options["activation"]]}
             config[name].update(options) # Add/replace user-specified options to the default configuration
 
         # Encoder modules
@@ -248,10 +284,10 @@ class GraphVelocityField(nn.Module):
             EdgeAwareAttentionLayer(hidden_dim, config) for _ in range(num_layers)
         ])
 
-        # Output weight matrices for projecting back from the hidden dimension to the original ones
-        self.node_head = nn.Linear(hidden_dim, node_dim) # W_{out}^X -> H x node_dim
-        self.edge_head = nn.Linear(hidden_dim, edge_dim) # W_{out}^F -> H x edge_dim
-        self.adjacency_head = nn.Linear(hidden_dim, 1) # w_{out}^A -> H x 1
+        # Fixed output projections; only the activation is user-configurable.
+        self.node_head = mlp(hidden_dim, node_dim, hidden_dims=[], **config["node_head"])
+        self.edge_head = mlp(hidden_dim, edge_dim, hidden_dims=[], **config["edge_head"])
+        self.adjacency_head = mlp(hidden_dim, 1, hidden_dims=[], **config["adjacency_head"])
 
     def forward(self, A: torch.Tensor, X: torch.Tensor, F: torch.Tensor,
                 t: float | torch.Tensor) -> dict[str, torch.Tensor]:
@@ -310,12 +346,13 @@ class GraphVelocityField(nn.Module):
         velocity_A = self.adjacency_head(b).squeeze(-1)
         velocity_F = self.edge_head(b)
 
-        # Stack together the outputs and symmetrize adjacency matrix and edge velocities tensor
+        # Apply structural constraints while all outputs still have a batch axis
         output = {
-            "A": (velocity_A + velocity_A.transpose(1, 2)) * 0.5,
+            "A": velocity_A,
             "X": self.node_head(h),
-            "F": (velocity_F + velocity_F.transpose(1, 2)) * 0.5,
+            "F": velocity_F,
         }
+        output = process_output(output, self.outputprocessing)
         return {key: value.squeeze(0) for key, value in output.items()} if single else output
 
     def embeddings_storage(self, n_sources: list[int], safety_factor: float = 3.0) -> int:
@@ -351,7 +388,7 @@ class GraphVelocityField(nn.Module):
         """
         # Assume activations use the model parameter dtype, as in current training.
         item_bytes = next(self.parameters()).element_size()
-        H = self.node_encoder[-1].out_features # Hidden embedding dimension
+        H = next(layer.out_features for layer in reversed(self.node_encoder) if isinstance(layer, nn.Linear)) # Hidden embedding dimension
         n_edge_embeddings = sum(n * n for n in n_sources)
         n_node_embeddings = sum(n_sources)
         n_time_embeddings = len(n_sources)
