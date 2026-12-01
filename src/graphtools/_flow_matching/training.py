@@ -206,6 +206,38 @@ def train_model(source: list[Data], target: list[Data], model: torch.nn.Module, 
                             "provide both missing-edge attributes or specify interpolation_method "
                             "in feature_extraction_kwargs"
                         )
+                # Supplied missing-edge data are preserved even when a policy is
+                # selected. Validate them before FGW, unless dense F takes precedence.
+                if (getattr(graph, "F", None) is None
+                        and getattr(graph, "missing_edge_index", None) is not None
+                        and getattr(graph, "missing_edge_attr", None) is not None):
+                    n = graph.num_nodes
+                    _validate_size(n, f"{location}.num_nodes")
+                    for indices, features in ((graph.edge_index, graph.edge_attr),
+                                              (graph.missing_edge_index, graph.missing_edge_attr)):
+                        if (not isinstance(indices, torch.Tensor) or indices.ndim != 2
+                                or indices.shape[0] != 2 or indices.dtype != torch.long):
+                            raise ValueError(f"{location}: edge indices must be long tensors of shape [2, E]")
+                        if (not isinstance(features, torch.Tensor) or features.ndim != 2
+                                or features.shape[0] != indices.shape[1] or features.shape[1] < 1):
+                            raise ValueError(f"{location}: edge features must have shape [E, d] aligned with indices")
+                        if ((indices < 0) | (indices >= n)).any():
+                            raise ValueError(f"{location}: edge indices must be between 0 and num_nodes - 1")
+                    if (graph.edge_attr.shape[1] != graph.missing_edge_attr.shape[1]
+                            or graph.edge_attr.dtype != graph.missing_edge_attr.dtype):
+                        raise ValueError(f"{location}: existing and missing edge features must share width and dtype")
+
+                    # Ordered-pair keys detect missing directions, duplicates and
+                    # overlap without allocating the dense [n, n, d] tensor.
+                    pair_indices = torch.cat((graph.edge_index,
+                                              graph.missing_edge_index.to(graph.edge_index.device)), dim=1)
+                    pair_keys = pair_indices[0] * n + pair_indices[1]
+                    if pair_keys.numel() != n * n or torch.unique(pair_keys).numel() != n * n:
+                        raise ValueError(
+                            f"{location}: existing and missing edges must cover every ordered node pair "
+                            "exactly once, including both directions and self-loops"
+                        )
+                    del pair_indices, pair_keys
                 progress.update(1)
 
     # Sanity checks on the model and optimizer

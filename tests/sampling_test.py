@@ -107,8 +107,10 @@ def test_fill_preserves_topology_and_existing_features(kind, kwargs, d, n, p, de
     assert torch.equal(original.edge_attr, filled.edge_attr)
     assert "missing_edge_attr" not in original
     missing = filled.missing_edge_index
-    assert (missing[0] <= missing[1]).all()
-    assert filled.num_edges // 2 + missing.shape[1] == n * (n + 1) // 2
+    keys = torch.cat((filled.edge_index, missing), dim=1)
+    keys = keys[0] * n + keys[1]
+    assert keys.numel() == n * n
+    assert torch.unique(keys).numel() == n * n
     assert filled.missing_edge_attr.shape == (missing.shape[1], d)
     result = edge_feature_tensor(filled)
     assert result.shape == (n, n, d)

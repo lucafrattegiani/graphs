@@ -15,17 +15,17 @@ def example(n=3):
 def test_values_and_independence():
     x = torch.tensor([[1., 0.], [0., 1.], [.5, .5]], dtype=torch.float64, requires_grad=True)
     g = Data(num_nodes=3, x=x, edge_index=torch.tensor([[2, 0], [0, 2]]),
-             edge_attr=torch.tensor([[3., 4.], [3., 4.]]),
-             missing_edge_index=torch.tensor([[0, 1, 0, 1, 2], [1, 2, 0, 1, 2]]),
-             missing_edge_attr=torch.tensor([[1., 2.], [5., 6.], [0., 0.], [0., 0.], [0., 0.]]))
+             edge_attr=torch.tensor([[3., 4.], [-3., -4.]]),
+             missing_edge_index=torch.tensor([[0, 1, 0, 1, 2, 1, 2], [1, 2, 0, 1, 2, 0, 1]]),
+             missing_edge_attr=torch.tensor([[1., 2.], [5., 6.], [0., 0.], [0., 0.], [0., 0.], [7., 8.], [9., 10.]]))
     before = g.clone()
     result = extract_features(g)
     assert isinstance(result, Data)
     assert set(result.keys()) == {"num_nodes", "A", "x", "F"}
     torch.testing.assert_close(result.A, torch.tensor([[0., 0., 1.], [0., 0., 0.], [1., 0., 0.]], dtype=torch.float64))
-    torch.testing.assert_close(result.F, torch.tensor([[[0., 0.], [1., 2.], [3., 4.]],
-                                                      [[1., 2.], [0., 0.], [5., 6.]],
-                                                      [[3., 4.], [5., 6.], [0., 0.]]], dtype=torch.float64))
+    torch.testing.assert_close(result.F, torch.tensor([[[0., 0.], [1., 2.], [-3., -4.]],
+                                                      [[7., 8.], [0., 0.], [5., 6.]],
+                                                      [[3., 4.], [9., 10.], [0., 0.]]], dtype=torch.float64))
     result.x.sum().backward()
     torch.testing.assert_close(x.grad, torch.ones_like(x))
     with torch.no_grad():
@@ -43,11 +43,12 @@ def test_variable_sizes(as_batch):
         graphs = Batch.from_data_list(graphs).to_data_list()
     output = [extract_features(graph) for graph in graphs]
     assert [g.num_nodes for g in output] == [1, 3, 5]
-    for g, n in zip(output, (1, 3, 5)):
+    for original, g, n in zip(graphs, output, (1, 3, 5)):
         assert g.A.shape == (n, n)
         assert g.x.shape == (n, 3)
         assert g.F.shape == (n, n, 2)
-        assert torch.equal(g.F, g.F.transpose(0, 1))
+        torch.testing.assert_close(g.F[original.edge_index[0], original.edge_index[1]], original.edge_attr)
+        torch.testing.assert_close(g.F[original.missing_edge_index[0], original.missing_edge_index[1]], original.missing_edge_attr)
 
 
 @pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
@@ -103,10 +104,11 @@ def test_integer_features_become_float():
 def test_pair_feature_gradients():
     g = Data(num_nodes=2, x=torch.ones(2, 1),
              edge_index=torch.empty(2, 0, dtype=torch.long), edge_attr=torch.empty(0, 1),
-             missing_edge_index=torch.tensor([[0, 0, 1], [1, 0, 1]]),
-             missing_edge_attr=torch.tensor([[2.], [3.], [4.]], requires_grad=True))
-    extract_features(g).F.sum().backward()
-    torch.testing.assert_close(g.missing_edge_attr.grad, torch.tensor([[2.], [1.], [1.]]))
+             missing_edge_index=torch.tensor([[0, 0, 1, 1], [1, 0, 1, 0]]),
+             missing_edge_attr=torch.tensor([[2.], [3.], [4.], [-2.]], requires_grad=True))
+    weights = torch.tensor([[1., 2.], [3., 4.]])
+    (extract_features(g).F[..., 0] * weights).sum().backward()
+    torch.testing.assert_close(g.missing_edge_attr.grad, torch.tensor([[2.], [1.], [4.], [3.]]))
 
 
 def incomplete_graph(orphan=None):
@@ -189,3 +191,19 @@ def test_existing_self_loop_is_preserved(n):
     if n > 1:
         torch.testing.assert_close(result.F[1, 1], torch.tensor([4., 5.]))
         torch.testing.assert_close(result.F[0, 1], result.F[1, 1])
+
+
+@pytest.mark.parametrize("mode", ["zero", "discrete", torch.tensor([3., 4.])])
+def test_missing_interpolation_covers_ordered_pairs(mode):
+    from graphtools.utils.preprocessing import interpolate_missing_edge_states
+    from graphtools.utils.matrices import edge_feature_tensor
+
+    graph = incomplete_graph()
+    result = interpolate_missing_edge_states(graph, method=mode)
+    keys = result.missing_edge_index[0] * 3 + result.missing_edge_index[1]
+    assert set(keys.tolist()) == {0, 1, 3, 4, 5, 7, 8}
+    assert torch.unique(keys).numel() == keys.numel()
+    for index, (source, target) in enumerate(result.missing_edge_index.T):
+        reverse = (result.missing_edge_index[0] == target) & (result.missing_edge_index[1] == source)
+        torch.testing.assert_close(result.missing_edge_attr[index], result.missing_edge_attr[reverse][0])
+    assert edge_feature_tensor(result).shape == (3, 3, result.edge_attr.shape[1])

@@ -371,30 +371,29 @@ def random_walk_matrix(graph: Data, device: torch.device | str | None = None,
     return random_walk
 
 def edge_feature_tensor(graph: Data, device: torch.device | str | None = None) -> torch.Tensor:
-    """Build symmetric dense edge feature tensor from graph edge attribute list.
+    """Build a dense edge feature tensor from specified edge indexes and corresponding features.
 
     Parameters
     ----------
     graph : torch_geometric.data.Data
-        edge_attr must have shape [num_edges, d_features], aligned with
-        edge_index. Every unordered node pair, including self-loops, must have at
-        least one entry across edge_index/edge_attr and the optional
-        missing_edge_index/missing_edge_attr pair. Missing pairs are stored
-        once in canonical direction and mirrored in the result. Diagonal
-        features are read from self-loop entries in the same way.
+        Graph object having the following required attributes:
+            - edge_index : list of existing edges having shape [2, E].
+            - missing_edge_index : list of absent edges having shape [2, M].
+            - edge_attr : tensor of edge features having shape [E, d].
+            - missing_edge_attr : tensor of absent edge features having shape [M, d].
     device : torch.device | str | None, default = None
         Computation and output device.
 
     Returns
     -------
     torch.Tensor
-        Symmetric [num_nodes, num_nodes, d_features] tensor preserving the
-        dtype of edge_attr. Missing pairs produce errors.
+        [num_nodes, num_nodes, d] tensor preserving edge_attr dtype, with each
+        feature vector at its specified (source, target) position.
     """
+    # Sanity checks on existing edges
     attributes = getattr(graph, "edge_attr", None)
     edges = getattr(graph, "edge_index", None)
 
-    # Sanity checks
     if not isinstance(attributes, torch.Tensor):
         raise ValueError("graph.edge_attr must exist and be a tensor")
     if attributes.ndim != 2 or attributes.shape[1] < 1:
@@ -402,46 +401,45 @@ def edge_feature_tensor(graph: Data, device: torch.device | str | None = None) -
     if not isinstance(edges, torch.Tensor) or edges.ndim != 2 or edges.shape[0] != 2:
         raise ValueError("graph.edge_index must have shape [2, num_edges]")
 
+    if attributes.shape[0] != edges.shape[1]:
+        raise ValueError("edge_attr must have one row per edge_index column")
+
+    # Sanity checks on missing edges
     missing_edges = getattr(graph, "missing_edge_index", None)
     missing_attributes = getattr(graph, "missing_edge_attr", None)
-    if (missing_edges is None) != (missing_attributes is None):
-        raise ValueError("missing_edge_index and missing_edge_attr must be supplied together")
-    if missing_edges is not None:
-        if not isinstance(missing_edges, torch.Tensor) or missing_edges.ndim != 2 or missing_edges.shape[0] != 2:
-            raise ValueError("missing_edge_index must have shape [2, num_missing_pairs]")
-        if not isinstance(missing_attributes, torch.Tensor) or missing_attributes.shape != (missing_edges.shape[1], attributes.shape[1]):
-            raise ValueError("missing_edge_attr must match missing_edge_index and edge_attr feature width")
-        if missing_attributes.dtype != attributes.dtype:
-            raise ValueError("missing_edge_attr and edge_attr must have the same dtype")
+
+    if missing_edges is None or missing_attributes is None:
+        raise ValueError("missing_edge_index and missing_edge_attr are required and must be supplied together")
+    if not isinstance(missing_edges, torch.Tensor) or missing_edges.ndim != 2 or missing_edges.shape[0] != 2:
+        raise ValueError("missing_edge_index must have shape [2, num_missing_pairs]")
+    if not isinstance(missing_attributes, torch.Tensor) or missing_attributes.shape != (missing_edges.shape[1], attributes.shape[1]):
+        raise ValueError("missing_edge_attr must match missing_edge_index and edge_attr feature width")
+    if missing_attributes.dtype != attributes.dtype:
+        raise ValueError("missing_edge_attr and edge_attr must have the same dtype")
 
     n = graph.num_nodes
     device = _graph_device(graph, device, attributes=(
         "edge_index", "edge_attr", "missing_edge_index", "missing_edge_attr"
     ))
-    edges = edges.to(device)
-    attributes = attributes.to(device)
-    if missing_edges is not None:
-        edges = torch.cat((edges, missing_edges.to(device)), dim=1)
-        attributes = torch.cat((attributes, missing_attributes.to(device)), dim=0)
+    
+    # Combine the required existing and missing assignments, even when one is empty.
+    edges = torch.cat((edges.to(device), missing_edges.to(device)), dim=1)
+    attributes = torch.cat((attributes.to(device), missing_attributes.to(device)), dim=0)
 
-    # Canonicalize directions and group all entries for each unordered pair.
-    pairs, inverse = torch.unique(edges.sort(dim=0).values.T, dim=0, return_inverse=True)
-    required = n * (n + 1) // 2
-    if pairs.shape[0] != required:
+    # Flatten ordered pairs to unique keys: (i, j) and (j, i) stay distinct.
+    if edges.dtype != torch.long:
+        raise ValueError("Edge indices must have dtype torch.long")
+    if torch.any((edges < 0) | (edges >= n)):
+        raise ValueError("Edge indices must be between 0 and num_nodes - 1")
+    keys = edges[0] * n + edges[1]
+    required = n * n
+    if keys.numel() != required or torch.unique(keys).numel() != required:
         raise ValueError(
-            f"Features are required for every node pair, including self-loops: "
-            f"found {pairs.shape[0]} of {required} unordered pairs"
+            "Features are required for every node pair exactly once, including "
+            "both directions and self-loops; missing or duplicate assignments found"
         )
-    result = attributes.new_zeros((n, n, attributes.shape[1]))
-    if required == 0:
-        return result
-    order = torch.argsort(inverse, stable=True)
-    sorted_groups = inverse[order]
-    first = torch.ones_like(sorted_groups, dtype=torch.bool)
-    first[1:] = sorted_groups[1:] != sorted_groups[:-1]
-    values = attributes[order[first]]
-    if not torch.equal(attributes, values[inverse]):
-        raise ValueError("Features for reverse or duplicate edges must be identical")
-    result[pairs[:, 0], pairs[:, 1]] = values
-    result[pairs[:, 1], pairs[:, 0]] = values
+
+    # Every position is covered once: no mirroring, averaging or implicit filling.
+    result = attributes.new_empty((n, n, attributes.shape[1]))
+    result[edges[0], edges[1]] = attributes
     return result

@@ -53,7 +53,8 @@ def sample_graph(n: int, device: torch.device | str = "cpu",
     interpolation_method : str | torch.Tensor | None, default = None
         None samples only existing edges. "fill" also samples every missing
         unordered pair, including absent self-loops, with the same state generator and parameters, storing
-        one canonical direction in missing_edge_index and missing_edge_attr.
+        both directions with identical features in missing_edge_index and
+        missing_edge_attr. Each absent self-loop is stored only once.
         "zero", "discrete", or a tensor of shape [edge_dim] use
         interpolate_missing_edge_states to complete missing features.
 
@@ -127,14 +128,18 @@ def sample_graph(n: int, device: torch.device | str = "cpu",
             existing_keys = unique_pairs[:, 0] * n + unique_pairs[:, 1]
             candidate_keys = candidates[0] * n + candidates[1]
             missing = candidates[:, ~torch.isin(candidate_keys, existing_keys)]
-            graph.missing_edge_index = missing
             if missing.shape[1]:
-                graph.missing_edge_attr = sample_states(
+                missing_features = sample_states(
                     n=missing.shape[1], state_type=edge_states,
                     device=device, **edge_states_kwargs,
                 )
             else:
-                graph.missing_edge_attr = features.new_empty((0, features.shape[1]))
+                missing_features = features.new_empty((0, features.shape[1]))
+            # Sample once per unordered pair, then copy to its reverse direction.
+            # Self-loops already have their only direction and must not be repeated.
+            off_diagonal = missing[0] != missing[1]
+            graph.missing_edge_index = torch.cat((missing, missing.flip(0)[:, off_diagonal]), dim=1)
+            graph.missing_edge_attr = torch.cat((missing_features, missing_features[off_diagonal]), dim=0)
         elif interpolation_method is not None:
             completed = interpolate_missing_edge_states(graph, method=interpolation_method, device=device)
             graph.edge_attr = completed.edge_attr

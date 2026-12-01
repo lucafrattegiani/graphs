@@ -188,6 +188,7 @@ def interpolate_missing_edge_states(graph: Data, method: str | torch.Tensor | No
     torch_geometric.data.Data
         New graph with attributes ``num_nodes``, ``edge_index``, ``edge_attr`, ``missing_edge_index``, and ``missing_edge_attr``.
         The missing edges are filled according to the specified policy. The output graph is placed on the specified device.
+        Generated pairs include both directions and each absent self-loop once. The resulting missing edges have symmetric interpolated features.
     """
     # Sanity checks
     if not isinstance(method, torch.Tensor):
@@ -221,11 +222,15 @@ def interpolate_missing_edge_states(graph: Data, method: str | torch.Tensor | No
     if ((edges < 0) | (edges >= n)).any():
         raise ValueError("edge_index must contain valid node indices")
 
-    # Interpolation of missing edges
-    pairs = edges.sort(dim=0).values
-    candidates = torch.triu_indices(n, n, offset=0, device=device)
-    missing_index = candidates[:, ~torch.isin(candidates[0] * n + candidates[1], pairs[0] * n + pairs[1])]
+    # Enumerate ordered pairs, including each self-loop exactly once.
+    # Keep (i, j) and (j, i) distinct instead of sorting their node indices.
+    nodes = torch.arange(n, device=device)
+    candidates = torch.cartesian_prod(nodes, nodes).T
+    existing_keys = edges[0] * n + edges[1]
+    candidate_keys = candidates[0] * n + candidates[1]
+    missing_index = candidates[:, ~torch.isin(candidate_keys, existing_keys)]
     count = missing_index.shape[1]
+    # All current policies assign one common fill vector to missing entries.
     if isinstance(method, torch.Tensor):
         fill = method.to(device)
         common_dtype = torch.promote_types(features.dtype, fill.dtype)

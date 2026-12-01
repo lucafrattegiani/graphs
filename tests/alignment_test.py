@@ -11,9 +11,9 @@ def source_graph(n):
 def target_graph():
     return Data(num_nodes=3, edge_index=torch.tensor([[0,1,1,2],[1,0,2,1]]),
                 x=torch.tensor([[1.,0.],[0.,1.],[.5,.5]]),
-                edge_attr=torch.tensor([[2.,4.],[2.,4.],[6.,8.],[6.,8.]]),
-                missing_edge_index=torch.tensor([[0,0,1,2],[2,0,1,2]]),
-                missing_edge_attr=torch.tensor([[100.,200.],[10.,20.],[30.,40.],[50.,60.]]))
+                edge_attr=torch.tensor([[2.,4.],[3.,5.],[6.,8.],[9.,11.]]),
+                missing_edge_index=torch.tensor([[0,0,1,2,2],[2,0,1,2,0]]),
+                missing_edge_attr=torch.tensor([[100.,200.],[10.,20.],[30.,40.],[50.,60.],[-70.,-80.]]))
 
 
 @pytest.mark.parametrize('exclude', [False, True])
@@ -51,7 +51,7 @@ def test_rectangular_soft_average(exclude):
     torch.testing.assert_close(result.F,expected)
     torch.testing.assert_close(result.A,R@dense.A.double()@R.T)
     torch.testing.assert_close(result.x,R@dense.x.double())
-    torch.testing.assert_close(result.F,result.F.transpose(0,1))
+    assert not torch.allclose(result.F, result.F.transpose(0, 1))
 
 
 @pytest.mark.parametrize('method', ['zero','discrete',torch.tensor([4.,5.])])
