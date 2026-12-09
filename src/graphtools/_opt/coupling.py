@@ -231,7 +231,7 @@ def hungarian_coupling(
 
 def align_graphs(source: Data, target: Data, coupling: torch.Tensor,
                  device: torch.device | str | None = None,
-                 exclude_missing_edges: bool = True) -> Data:
+                 exclude_missing_edges: bool = True) -> tuple[Data, torch.Tensor]:
     """
     Align an extracted target representation into source-node coordinates.
 
@@ -242,8 +242,8 @@ def align_graphs(source: Data, target: Data, coupling: torch.Tensor,
         A and may carry x and F. Source supplies num_nodes/order only.
         Missing edge features must already have been imputed.
     coupling : torch.Tensor
-        Nonnegative finite plan [n_source, n_target]. Rows must have positive
-        mass and are normalized internally to form R.
+        Nonnegative finite plan [n_source, n_target]. Zero-mass rows are
+        removed; remaining rows are normalized internally to form R.
     device : torch.device | str | None, default = None
         Computation/output device. None requires consumed target tensors and
         coupling to share a device. Explicit transfers do not modify inputs.
@@ -254,11 +254,11 @@ def align_graphs(source: Data, target: Data, coupling: torch.Tensor,
 
     Returns
     -------
-    torch_geometric.data.Data
-        Continuous target with num_nodes=n_source, A=R A_target R^T,
-        optional x=R x_target and F. No thresholding or diagonal removal is
-        applied. Inputs are unchanged and autograd connections are retained.
+    tuple[torch_geometric.data.Data, torch.Tensor]
+        - Continuous target graph aligned with source graph.
+        - List of source nodes removed from the alignment due to zero row mass.
     """
+    # Sanity checks 
     if not isinstance(source, Data) or not isinstance(target, Data):
         raise TypeError("source and target must be PyG Data graphs")
     if not isinstance(exclude_missing_edges, bool):
@@ -273,9 +273,10 @@ def align_graphs(source: Data, target: Data, coupling: torch.Tensor,
         raise ValueError("target.x must have shape [num_nodes, node_dim]")
     if F is not None and (F.ndim != 3 or F.shape[:2] != (n_target, n_target)):
         raise ValueError("target.F must have shape [num_nodes, num_nodes, edge_dim]")
-    # Binary A retains original connectivity independently of imputed states.
     if exclude_missing_edges and F is not None and not ((A == 0) | (A == 1)).all():
         raise ValueError("exclude_missing_edges requires binary target.A describing original connectivity")
+
+    # Device selection
     tensors = tuple(t for t in (coupling, A, x, F) if t is not None)
     if device is None:
         if len({t.device for t in tensors}) != 1:
@@ -283,14 +284,26 @@ def align_graphs(source: Data, target: Data, coupling: torch.Tensor,
         device = coupling.device
     dtype = torch.promote_types(torch.float32, _floating_dtype(*tensors))
     coupling = coupling.to(device=device, dtype=dtype)
+
+    # Row-sum positive mass check
     A = A.to(device=device, dtype=dtype)
     x = x.to(device=device, dtype=dtype) if x is not None else None
     F = F.to(device=device, dtype=dtype) if F is not None else None
     if not torch.isfinite(coupling).all() or (coupling < 0).any():
         raise ValueError("coupling must contain finite nonnegative values")
     row_mass = coupling.sum(dim=1, keepdim=True)
-    if not torch.isfinite(row_mass).all() or (row_mass <= 0).any():
-        raise ValueError("Every coupling row must have positive finite mass; zero-mass nodes need an explicit policy")
+    if not torch.isfinite(row_mass).all():
+        raise ValueError("Coupling row masses must be finite")
+
+    # Remove zero-mass source nodes from the alignment
+    active = row_mass.squeeze(1) > 0
+    removed_nodes = torch.nonzero(~active, as_tuple=True)[0]
+    if removed_nodes.numel() == n_source:
+        raise ValueError("Coupling must have at least one source row with positive mass")
+    if removed_nodes.numel():
+        # Preserve source order while discarding rows that cannot be normalized
+        coupling = coupling[active]
+        row_mass = row_mass[active]
 
     R = coupling / row_mass
     adjacency_intermediate = R @ A
@@ -315,7 +328,8 @@ def align_graphs(source: Data, target: Data, coupling: torch.Tensor,
             aligned_F = divided_F.masked_fill(~supported.unsqueeze(-1), 0)
             del divided_F, denominator, supported
         aligned_F = aligned_F.contiguous()
-    return Data(num_nodes=n_source, A=aligned_A, x=aligned_x, F=aligned_F)
+    aligned = Data(num_nodes=n_source - removed_nodes.numel(), A=aligned_A, x=aligned_x, F=aligned_F)
+    return aligned, removed_nodes
 
 
 def hungarian_coupling_storage(

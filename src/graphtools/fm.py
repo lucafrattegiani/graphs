@@ -57,8 +57,11 @@ class GraphFlow:
         Floating-point parameter dtype.
     optimizer : str, default = "adam"
         Selected optimizer {adam, adamw, sgd, rmsprop or adagrad}. Optimizer kwargs can be specified in fit().
-    outputprocessing : dict or None
-        Structural projections for predicted velocities
+    matrix_properties : dict or None
+        Properties assumed for input matrices, available configurations are:
+            - "A" -> "symmetric", "no_self_loops"
+            - "X" -> "soft"
+            - "F" -> "symmetric", "antisymmetric", "no_self_loops"
 
     Attributes
     ----------
@@ -81,7 +84,7 @@ class GraphFlow:
                  device: torch.device | str = "cpu",
                  dtype: torch.dtype = torch.float32,
                  optimizer: str = "adam",
-                 outputprocessing: dict | None = None):
+                 matrix_properties: dict | None = None):
 
         # Sanity checks on specified type
         if not isinstance(dtype, torch.dtype) or not dtype.is_floating_point:
@@ -94,7 +97,7 @@ class GraphFlow:
             "hidden_dim": hidden_dim,
             "num_layers": num_layers,
             "mlp_kwargs": mlp_kwargs,
-            "outputprocessing": outputprocessing,
+            "matrix_properties": matrix_properties,
         })
 
         # Initialize the model for the field approximation
@@ -108,6 +111,11 @@ class GraphFlow:
         self.history = [] # Store training metrics for each epoch
         self.training_config = {} # Store training settings for each epoch 
         self.epochs_trained = 0
+
+    @property
+    def matrix_properties(self) -> dict:
+        """Declared matrix properties used by the underlying velocity model."""
+        return self.model.matrix_properties
 
     @property
     def device(self) -> torch.device:
@@ -354,7 +362,12 @@ class GraphFlow:
         """
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
         optimizer_config = checkpoint.get("optimizer_config", {"name": "adam", "kwargs": {}})
-        flow = cls(**checkpoint["model_config"], device=device,
+        model_config = deepcopy(checkpoint["model_config"])
+        # Accept the previous parameter name when loading existing checkpoints.
+        # Property values still follow the new contract (e.g. soft, not zero_sum).
+        if "outputprocessing" in model_config:
+            model_config["matrix_properties"] = model_config.pop("outputprocessing")
+        flow = cls(**model_config, device=device,
                    optimizer=optimizer_config["name"],
                    dtype=checkpoint["dtype"] if dtype is None else dtype)
         # Older checkpoints stored output heads as Linear, rather than Sequential.

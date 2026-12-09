@@ -67,54 +67,60 @@ def zero_sum(value: torch.Tensor, dim: int = -1) -> torch.Tensor:
     return value - value.mean(dim=dim, keepdim=True)
 
 
-def process_output(output: dict[str, torch.Tensor], outputprocessing: dict | None = None) -> dict:
+def zero_diagonal(value: torch.Tensor, dim1: int = -2, dim2: int = -1) -> torch.Tensor:
     """
-    Apply configured projections to graph velocity components.
+    Set diagonal entries along two axes to zero.
 
     Parameters
     ----------
-    output : dict
-        Torch tensors to be processed, with or without a batch axis.
-    outputprocessing : dict or None
-        Component names mapped to an outprocessing method:
-            - "symmetric": symmetrize along the last two axes.
-            - "antisymmetric": antisymmetrize along the last two axes.
-            - "zero_sum": subtract the mean along the last axis of each vector.
-            - None: no processing.
+    value : torch.Tensor
+        Matrix or tensor, with or without a batch axis.
+    dim1, dim2 : int
+        Axes defining the diagonal.
 
     Returns
     -------
-    dict
-        Processed Torch tensors according to the specified processing methods.
+    torch.Tensor
+        Same shape, dtype and device as value, with zero diagonal, off-diagonal entries are unchanged.
     """
-    # Available processing methods
-    methods = {"symmetric": symmetrize, "antisymmetric": antisymmetrize, "zero_sum": zero_sum}
-    # Default simmetrization of adjacency matrix
-    if outputprocessing is None:
-        outputprocessing = {"A": ["symmetric"]}
+    result = value.clone()
+    # Modify only the copy; diagonal() is a view across the selected axes.
+    result.diagonal(dim1=dim1, dim2=dim2).zero_()
+    return result
 
-    # Apply processing
-    processed = dict(output)
-    for component, operations in outputprocessing.items():
 
-        # Check coerency between output and processing components
-        if component not in output:
-            raise ValueError(f"Unknown output component {component!r}")
-        if operations is None: # Avoid processing for this component if no operation is specified
+def process_velocity(velocity: dict[str, torch.Tensor], matrix_properties: dict) -> dict:
+    """
+    Constrain predicted velocities according to declared matrix properties.
+
+    Parameters
+    ----------
+    velocity : dict
+        Velocities A [..., N, N], X [..., N, K], F [..., N, N, d].
+        Single graphs and batches use the same node/feature axes.
+    matrix_properties : dict
+        Input graph's components properties as strings, lists or None:
+            - "symmetric" -> Implies symmetric velocity matrices.
+            - "antisymmetric" -> Implies antisymmetric velocity matrices.
+            - "soft" -> Implies zero-sum on row vectors of velocity matrices.
+    Returns
+    -------
+    dict
+        New mapping of processed velocities, to satisfy original matrix properties.
+    """
+    methods = {"symmetric": symmetrize, "antisymmetric": antisymmetrize}
+    processed = dict(velocity)
+    for component, properties in matrix_properties.items():
+        if properties is None:
             continue
-
-        # Identify selected processing methods for the current component and apply them sequentially
-        operations = [operations] if isinstance(operations, str) else operations
-
-        # Adjacency: node coordinates are in the last two axes
-        # Feature tensor: edge coordinates are in the third and second last axes
-        dim1, dim2 = (-3, -2) if component == "F" else (-2, -1)
-
-        for method in operations:
-            if method not in methods:
-                raise ValueError(f"Unknown output processing method {method!r}; choose from {tuple(methods)}")
-            if method == "zero_sum":
-                processed[component] = methods[method](processed[component])
+        properties = [properties] if isinstance(properties, str) else properties
+        for property_name in properties:
+            if property_name == "no_self_loops":
+                continue  # Retained for future generation; not a velocity constraint.
+            if property_name == "soft":
+                processed[component] = zero_sum(processed[component])
             else:
-                processed[component] = methods[method](processed[component], dim1=dim1, dim2=dim2) # Apply the selected processing method to the current component
+                # F has a final feature axis; transpose only the node coordinates.
+                dim1, dim2 = (-3, -2) if component == "F" else (-2, -1)
+                processed[component] = methods[property_name](processed[component], dim1, dim2)
     return processed

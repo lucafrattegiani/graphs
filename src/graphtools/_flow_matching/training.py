@@ -183,10 +183,31 @@ def train_model(source: list[Data], target: list[Data], model: torch.nn.Module, 
     _validate_size(batch_size, "batch_size")
     if not source or not target:
         raise ValueError("source and target datasets must be nonempty")
+
+    # Check declared property options only, not the numerical values of the data.
+    matrix_properties = getattr(model, "matrix_properties", None)
+    allowed_properties = {
+        "X": {"soft"},
+        "A": {"symmetric", "antisymmetric", "no_self_loops"},
+        "F": {"symmetric", "antisymmetric", "no_self_loops"},
+    }
+    if matrix_properties is not None:
+        if not isinstance(matrix_properties, dict):
+            raise TypeError("matrix_properties must be a dictionary or None")
+        for component, properties in matrix_properties.items():
+            if component not in allowed_properties:
+                raise ValueError(f"Unknown matrix_properties component {component!r}; choose from X, A and F")
+            properties = [] if properties is None else [properties] if isinstance(properties, str) else properties
+            if not isinstance(properties, list) or not all(
+                isinstance(name, str) and name in allowed_properties[component] for name in properties
+            ):
+                raise ValueError(
+                    f"Properties for {component} must be chosen from {sorted(allowed_properties[component])}"
+                )
     
     # Check attributes presence
     interpolation_method = (feature_extraction_kwargs or {}).get("interpolation_method")
-    with tqdm(total=len(source) + len(target), desc="Checking input data validity:",
+    with tqdm(total=len(source) + len(target), desc="Checking input data validity",
               ncols=120, dynamic_ncols=sys.stderr.isatty(), leave=True) as progress:
         for dataset_name, dataset in (("source", source), ("target", target)):
             for index, graph in enumerate(dataset):
@@ -292,9 +313,10 @@ def train_model(source: list[Data], target: list[Data], model: torch.nn.Module, 
     model.train() # Set the model in training mode
 
     # Loop over the specified number of epochs
-    with tqdm(range(epochs), desc="Training epochs:", unit="epoch", ncols=120, dynamic_ncols=sys.stderr.isatty(), leave=True) as progress:
+    with tqdm(range(epochs), desc="Training epochs", unit="epoch", ncols=120, dynamic_ncols=sys.stderr.isatty(), leave=True) as progress:
         for epoch in progress:
             totals = {"total": 0.0, "flow_matching": 0.0, "endpoint": 0.0} # Total loss values are computed after each epoch
+            processed_graphs = 0 # Store progressive count of processed graphs
             batches = sample_batches(len(source), len(target), batch_size, **(batch_kwargs or {})) # Generate batches for the current epoch
         
             # Loop over each batch of source and target indices
@@ -322,12 +344,36 @@ def train_model(source: list[Data], target: list[Data], model: torch.nn.Module, 
                     source_prepared = [extract_features(graph, **feature_extraction) for graph in source_batch]
                     target_prepared = [extract_features(graph, **feature_extraction) for graph in target_batch]
 
-                    # Align target graphs to source ones
-                    target_aligned = [
-                        align_graphs(start, target_prepared[j], plan, **alignment)
-                        for start, j, plan in zip(source_prepared, info["assignment"].tolist(), info["node_couplings"])
-                    ]
-                    del info # Assignment and node plans are no longer needed after alignment.
+                    # Align each target to the coupled source graph
+                    target_aligned = []
+                    for index, (start, j, plan) in enumerate(zip(
+                        source_prepared, info["assignment"].tolist(), info["node_couplings"]
+                    )):
+                        aligned, removed_nodes = align_graphs(start, target_prepared[j], plan, **alignment)
+
+                        # Check for removed source nodes
+                        if removed_nodes.numel():
+
+                            # Identify excluded source nodes
+                            keep = torch.ones(start.num_nodes, dtype=torch.bool, device=start.A.device)
+                            keep[removed_nodes.to(start.A.device)] = False
+
+                            # Remove excluded nodes
+                            source_prepared[index] = Data(
+                                num_nodes=start.num_nodes - removed_nodes.numel(),
+                                A=start.A[keep][:, keep],
+                                x=start.x[keep],
+                                F=start.F[keep][:, keep],
+                            )
+
+                            # Notify zer-mass node removal
+                            tqdm.write(
+                                f"Warning: alignment removed {removed_nodes.numel()}/{start.num_nodes} "
+                                f"source nodes ({100 * removed_nodes.numel() / start.num_nodes:.1f}%) "
+                                "due to zero coupling mass."
+                            )
+                        target_aligned.append(aligned)
+                    del info # Assignment and node plans are no longer needed after alignment
                     del target_prepared # Original target representations are no longer needed
 
                     # Device and dtype correction
@@ -391,6 +437,10 @@ def train_model(source: list[Data], target: list[Data], model: torch.nn.Module, 
                     optimizer.zero_grad(set_to_none=True)
                     raise RuntimeError("Non-finite gradients; optimizer step was not performed")
                 optimizer.step() # Update model parameters
+
+                # Graph-weighted running mean over completed batches in this epoch
+                processed_graphs += count
+                progress.set_postfix(loss=f"{totals['total'] / processed_graphs:.4f}")
                 del start, end, source_groups, target_groups
                 del source_batch, target_batch # Release minibatch references.
         

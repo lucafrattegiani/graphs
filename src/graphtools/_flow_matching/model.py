@@ -7,7 +7,7 @@ import torch
 from torch import nn
 
 from ..validity import _validate_size
-from .outprocessing import process_output
+from .outprocessing import process_velocity
 
 #--------------------------------------------------
 #SUB-MODULES ARCHITECTURES
@@ -227,18 +227,18 @@ class GraphVelocityField(nn.Module):
         applied after the projection and before structural output processing.
         Omitting activation uses SiLU for hidden layers and a linear output.
         Explicit lists must contain one entry per linear layer, including output.
-    outputprocessing : dict or None
-        Output projections by component, applied after the velocity heads.
-        Options are can be specified as a list of strings among the following options:
-            - "symmetric": symmetrize along the last two axes.
-            - "antisymmetric": antisymmetrize along the last two axes.
-            - "zero_sum": center each vector along the last axis.
-            - None: no processing.
+    matrix_properties : dict or None
+        Properties assumed for source and target matrices. X supports "soft";
+        A and F support "symmetric", "antisymmetric" and "no_self_loops".
+        Values may be strings, lists or None. None defaults to symmetric A;
+        {} declares no properties. Soft X enforces zero-sum node velocities.
+        no_self_loops is stored for future generation, without zeroing predicted
+        diagonals. Input properties are assumed, not numerically validated.
     """
 
     def __init__(self, node_dim: int, edge_dim: int, hidden_dim: int = 64,
                  num_layers: int = 3, mlp_kwargs: dict | None = None,
-                 outputprocessing: dict | None = None):
+                 matrix_properties: dict | None = None):
         super().__init__()
 
         # Sanity checks on input dimensions
@@ -247,7 +247,7 @@ class GraphVelocityField(nn.Module):
             _validate_size(value, name)
         self.node_dim = node_dim # Node feature dimension
         self.edge_dim = edge_dim # Edge feature dimension
-        self.outputprocessing = deepcopy(outputprocessing)
+        self.matrix_properties = deepcopy({"A": ["symmetric"]} if matrix_properties is None else matrix_properties)
 
         # Configuration for MLP sub-modules
         config = { # Set default status -> 1 hidden layer with hidden_dim width (can be overwritten by user-specified mlp_kwargs)
@@ -352,7 +352,7 @@ class GraphVelocityField(nn.Module):
             "X": self.node_head(h),
             "F": velocity_F,
         }
-        output = process_output(output, self.outputprocessing)
+        output = process_velocity(output, self.matrix_properties)
         return {key: value.squeeze(0) for key, value in output.items()} if single else output
 
     def embeddings_storage(self, n_sources: list[int], safety_factor: float = 3.0) -> int:

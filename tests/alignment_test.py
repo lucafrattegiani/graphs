@@ -21,7 +21,8 @@ def test_hard_permutation(exclude):
     target = target_graph()
     dense = extract_features(target)
     order = torch.tensor([2,0,1])
-    result = align_graphs(target,extract_features(target),torch.eye(3)[order]/3,exclude_missing_edges=exclude)
+    result, removed_nodes = align_graphs(target,extract_features(target),torch.eye(3)[order]/3,exclude_missing_edges=exclude)
+    assert removed_nodes.dtype == torch.long and removed_nodes.numel() == 0
     expected_F = dense.F * dense.A.unsqueeze(-1) if exclude else dense.F
     torch.testing.assert_close(result.F, expected_F[order][:,order])
     torch.testing.assert_close(result.A, dense.A[order][:,order])
@@ -47,7 +48,7 @@ def test_rectangular_soft_average(exclude):
                     mass += weight
             if exclude and mass > 0:
                 expected[a,b] /= mass
-    result = align_graphs(source_graph(2),extract_features(target),T,exclude_missing_edges=exclude)
+    result, removed_nodes = align_graphs(source_graph(2),extract_features(target),T,exclude_missing_edges=exclude)
     torch.testing.assert_close(result.F,expected)
     torch.testing.assert_close(result.A,R@dense.A.double()@R.T)
     torch.testing.assert_close(result.x,R@dense.x.double())
@@ -59,7 +60,7 @@ def test_rectangular_soft_average(exclude):
 def test_imputation_and_no_supported_edges(method,exclude):
     target = source_graph(2)
     target.edge_attr = torch.empty(0,2)
-    result = align_graphs(source_graph(2),extract_features(target, interpolation_method=method),torch.eye(2),exclude_missing_edges=exclude)
+    result, removed_nodes = align_graphs(source_graph(2),extract_features(target, interpolation_method=method),torch.eye(2),exclude_missing_edges=exclude)
     expected = method if isinstance(method,torch.Tensor) else torch.tensor([0.,0.,1.] if method=='discrete' else [0.,0.])
     if exclude:
         expected = torch.zeros_like(expected)
@@ -70,7 +71,7 @@ def test_imputation_and_no_supported_edges(method,exclude):
 def test_renormalization_preserves_constant_present_feature():
     target = target_graph()
     target.edge_attr.fill_(10.)
-    result = align_graphs(source_graph(1),extract_features(target),torch.ones(1,3))
+    result, removed_nodes = align_graphs(source_graph(1),extract_features(target),torch.ones(1,3))
     torch.testing.assert_close(result.F,torch.full((1,1,2),10.))
 
 
@@ -84,7 +85,7 @@ def test_soft_adjacency_rejected_when_excluding_missing_edges():
     target.A.fill_(.5)
     with pytest.raises(ValueError, match="binary"):
         align_graphs(source_graph(3), target, torch.eye(3))
-    result = align_graphs(source_graph(3), target, torch.eye(3), exclude_missing_edges=False)
+    result, removed_nodes = align_graphs(source_graph(3), target, torch.eye(3), exclude_missing_edges=False)
     torch.testing.assert_close(result.A, target.A)
 
 
@@ -95,7 +96,7 @@ def test_optional_components(with_x,with_edges):
         target.x = None
     if not with_edges:
         target.edge_attr = None
-    result = align_graphs(source_graph(3),extract_features(target),torch.eye(3))
+    result, removed_nodes = align_graphs(source_graph(3),extract_features(target),torch.eye(3))
     assert (result.x is not None)==with_x
     assert ('F' in result)==with_edges
 
@@ -107,7 +108,7 @@ def test_gradients_and_no_mutation(exclude):
         target[key].requires_grad_()
     before = target.clone()
     T = torch.tensor([[1.,0.,0.],[0.,1.,0.]],requires_grad=True)
-    result = align_graphs(source_graph(2),extract_features(target),T,exclude_missing_edges=exclude)
+    result, removed_nodes = align_graphs(source_graph(2),extract_features(target),T,exclude_missing_edges=exclude)
     (result.A.sum()+result.x.sum()+result.F.sum()).backward()
     assert torch.isfinite(T.grad).all()
     for key in ('x','edge_attr','missing_edge_attr'):
@@ -126,7 +127,7 @@ def test_invalid_plan(T):
 @pytest.mark.parametrize('device',['cpu']+(['cuda'] if torch.cuda.is_available() else []))
 def test_device(device):
     target = target_graph()
-    result = align_graphs(source_graph(3),extract_features(target),torch.eye(3),device=device)
+    result, removed_nodes = align_graphs(source_graph(3),extract_features(target),torch.eye(3),device=device)
     assert all(result[key].device.type==device for key in ('A','x','F'))
     assert target.x.device.type=='cpu'
 
@@ -134,3 +135,30 @@ def test_device(device):
 def test_mixed_devices():
     with pytest.raises(ValueError,match='same device'):
         align_graphs(source_graph(3),extract_features(target_graph()),torch.eye(3,device='meta'))
+
+
+@pytest.mark.parametrize('exclude', [False, True])
+def test_zero_mass_rows_are_removed_without_mutating_inputs(exclude):
+    source = source_graph(4)
+    target = extract_features(target_graph())
+    T = torch.tensor([[0., 0., 0.], [.1, .2, .3], [0., 0., 0.], [.6, 0., .2]],
+                     requires_grad=True)
+    original = T.detach().clone()
+    result, removed = align_graphs(source, target, T, exclude_missing_edges=exclude)
+    expected, empty = align_graphs(source_graph(2), target, T[[1, 3]],
+                                  exclude_missing_edges=exclude)
+    assert removed.tolist() == [0, 2]
+    assert removed.dtype == torch.long and removed.device == result.A.device
+    assert result.num_nodes == 2 and empty.numel() == 0
+    for name in ('A', 'x', 'F'):
+        torch.testing.assert_close(result[name], expected[name])
+    assert source.num_nodes == 4
+    torch.testing.assert_close(T, original)
+    (result.A.sum() + result.x.sum() + result.F.sum()).backward()
+    assert torch.isfinite(T.grad).all()
+    assert T.grad[[0, 2]].count_nonzero() == 0
+
+
+def test_all_zero_rows_cannot_produce_an_empty_graph():
+    with pytest.raises(ValueError, match='at least one source row'):
+        align_graphs(source_graph(2), extract_features(target_graph()), torch.zeros(2, 3))
