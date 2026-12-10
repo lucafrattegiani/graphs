@@ -46,7 +46,8 @@ def test_invalid_pairs():
         resolve_sizes([incomplete], [graph(2, 0)])
 
 
-def test_training_removes_matching_source_nodes_and_reports_warning(monkeypatch, capsys):
+@pytest.mark.parametrize("grad_clip", [None, 0.1])
+def test_training_removes_matching_source_nodes_and_reports_warning(monkeypatch, capsys, grad_clip):
     import graphtools._flow_matching.training as training
 
     source = Data(
@@ -77,13 +78,28 @@ def test_training_removes_matching_source_nodes_and_reports_warning(monkeypatch,
     monkeypatch.setattr(training, "sample_time", lambda n, **kwargs: torch.zeros(
         n, device=kwargs["device"], dtype=kwargs["dtype"]))
     model = RecordingModel()
+    clipping_calls = []
+    original_clip = torch.nn.utils.clip_grad_norm_
+
+    def clip(parameters, max_norm, **kwargs):
+        # Both subgroups must have completed backward before clipping starts.
+        assert len(model.inputs) == 2
+        clipping_calls.append(max_norm)
+        return original_clip(parameters, max_norm, **kwargs)
+
+    monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", clip)
     history = training.train_model(
         [source], [target, target.clone()], model,
         torch.optim.SGD(model.parameters(), lr=0.01),
         epochs=1, batch_size=2, device="cpu",
         alignment_kwargs={"exclude_missing_edges": False},
+        grad_clip=grad_clip,
     )
     assert len(history) == 1 and len(model.inputs) == 2
+    assert clipping_calls == ([] if grad_clip is None else [grad_clip])
+    if grad_clip is not None:
+        # SGD's parameter displacement is bounded by learning rate * max norm.
+        assert 0 < abs(model.weight.item() - 0.5) <= 0.01 * grad_clip + 1e-7
     for (A, X, F), indices in zip(model.inputs, (torch.tensor([0, 2]), torch.arange(3))):
         torch.testing.assert_close(A[0], before.A[indices][:, indices])
         torch.testing.assert_close(X[0], before.x[indices])
@@ -92,3 +108,13 @@ def test_training_removes_matching_source_nodes_and_reports_warning(monkeypatch,
     assert source.num_nodes == 3
     for name in ("A", "x", "F", "C", "edge_index", "edge_attr"):
         torch.testing.assert_close(source[name], before[name])
+
+
+@pytest.mark.parametrize("grad_clip", [0., -1., float("nan"), float("inf")])
+def test_invalid_gradient_clip_threshold(grad_clip):
+    from graphtools._flow_matching.training import train_model
+
+    model = torch.nn.Linear(1, 1)
+    with pytest.raises(ValueError, match="grad_clip"):
+        train_model([], [], model, torch.optim.SGD(model.parameters(), lr=0.01),
+                    epochs=1, batch_size=1, device="cpu", grad_clip=grad_clip)

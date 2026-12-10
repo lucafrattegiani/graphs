@@ -160,6 +160,7 @@ class GraphFlow:
         time_kwargs: dict | None = None,
         path_kwargs: dict | None = None,
         loss_kwargs: dict | None = None,
+        grad_clip: float | None = None,
     ) -> list[dict[str, float | int]]:
         """
         Train the existing model and append epoch metrics to history. Multiple fit() calls modify the current state of the model,
@@ -178,10 +179,11 @@ class GraphFlow:
         epochs, batch_size : int
             Specified number of epochs and batch size.
             Each epoch visits all targets once and samples sources with replacement.
-
         optimizer_kwargs : dict or None, optional
             Options for the optimizer. See torch.optim.Optimizer for details.
-
+        grad_clip : float or None, optional
+            Maximum global gradient norm, applied once per batch after all
+            subgroup backward passes. None disables clipping.
         hungarian_kwargs, alignment_kwargs, resolve_sizes_kwargs, feature_extraction_kwargs, batch_kwargs, time_kwargs, path_kwargs, loss_kwargs : dict or None
             Options for various components of the flow matching process. See graphtools._flow_matching.training.train_model() for details.
 
@@ -231,6 +233,7 @@ class GraphFlow:
             feature_extraction_kwargs=feature_extraction_kwargs,
             batch_kwargs=batch_kwargs, time_kwargs=time_kwargs,
             path_kwargs=path_kwargs, loss_kwargs=loss_kwargs,
+            grad_clip=grad_clip,
         )
         recorded_kwargs = dict(kwargs) # Kwargs applicable to every batch
 

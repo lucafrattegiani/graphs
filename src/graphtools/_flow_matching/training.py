@@ -115,7 +115,8 @@ def resolve_sizes(source: list[Data], target: list[Data], padding: bool = False)
 def train_model(source: list[Data], target: list[Data], model: torch.nn.Module, optimizer: torch.optim.Optimizer,
     *, epochs: int, batch_size: int, device: torch.device | str, hungarian_kwargs: dict | None = None, alignment_kwargs: dict | None = None,
     resolve_sizes_kwargs: dict | None = None, feature_extraction_kwargs: dict | None = None, batch_kwargs: dict | None = None,
-    time_kwargs: dict | None = None, path_kwargs: dict | None = None, loss_kwargs: dict | None = None) -> list[dict[str, float | int]]:
+    time_kwargs: dict | None = None, path_kwargs: dict | None = None, loss_kwargs: dict | None = None,
+    grad_clip: float | None = None) -> list[dict[str, float | int]]:
     """
     Velocity model training on source and target graph datasets.
 
@@ -168,6 +169,9 @@ def train_model(source: list[Data], target: list[Data], model: torch.nn.Module, 
             - "lambda_X": float -> Weight for node features loss.
             - "lambda_F": float -> Weight for flow matching loss.
             - "beta_endpoint": float -> Weight for endpoint loss.
+    grad_clip : float or None, optional
+        Positive finite maximum global gradient norm. Applied once per batch
+        after all subgroup backward passes; None disables clipping.
     Returns
     -------
     list[dict]
@@ -181,6 +185,8 @@ def train_model(source: list[Data], target: list[Data], model: torch.nn.Module, 
     # Sanity checks on the input parameters
     _validate_size(epochs, "epochs")
     _validate_size(batch_size, "batch_size")
+    if grad_clip is not None and not 0 < grad_clip < float("inf"):
+        raise ValueError("grad_clip must be finite and positive, or None")
     if not source or not target:
         raise ValueError("source and target datasets must be nonempty")
 
@@ -436,6 +442,11 @@ def train_model(source: list[Data], target: list[Data], model: torch.nn.Module, 
                 if any(p.grad is not None and not torch.isfinite(p.grad).all().item() for p in parameters): # Check gradient fineteness to avoid NaN parameters
                     optimizer.zero_grad(set_to_none=True)
                     raise RuntimeError("Non-finite gradients; optimizer step was not performed")
+                
+                # Clip the global norm after accumulating every subgroup in the batch
+                if grad_clip is not None:
+                    torch.nn.utils.clip_grad_norm_(parameters, grad_clip, error_if_nonfinite=True)
+                    
                 optimizer.step() # Update model parameters
 
                 # Graph-weighted running mean over completed batches in this epoch
