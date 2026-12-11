@@ -4,9 +4,14 @@ import torch
 from tqdm import tqdm
 from torch_geometric.data import Data
 
-from ..validity import _validate_size
+from ..validity import _validate_size, _validate_training_graph
 from ..utils.training import sample_batches
 from ..utils.efficiency import graph_size
+from ..graphon import sample_graph
+from ..utils.matrices import (
+    adjacency_matrix, laplacian_matrix, jaccard_similarity_matrix,
+    inverse_shortest_path_matrix,
+)
 from .._opt.coupling import hungarian_coupling, align_graphs, align_graphs_storage, hungarian_coupling_storage
 from .._opt.representation import extract_features
 from .paths import sample_time, probability_path, vector_field
@@ -112,7 +117,7 @@ def resolve_sizes(source: list[Data], target: list[Data], padding: bool = False)
 # Routines
 #--------------------------------------------------
 
-def train_model(source: list[Data], target: list[Data], model: torch.nn.Module, optimizer: torch.optim.Optimizer,
+def train_model(source: list[Data] | dict, target: list[Data], model: torch.nn.Module, optimizer: torch.optim.Optimizer,
     *, epochs: int, batch_size: int, device: torch.device | str, hungarian_kwargs: dict | None = None, alignment_kwargs: dict | None = None,
     resolve_sizes_kwargs: dict | None = None, feature_extraction_kwargs: dict | None = None, batch_kwargs: dict | None = None,
     time_kwargs: dict | None = None, path_kwargs: dict | None = None, loss_kwargs: dict | None = None,
@@ -122,8 +127,36 @@ def train_model(source: list[Data], target: list[Data], model: torch.nn.Module, 
 
     Parameters
     ----------
-    source, target : list[Data]
-        Nonempty datasets of undirected unweighted graphs passed as torch_geometric.data.Data objects. 
+    source : list[Data] or dict
+        Fixed source dataset, or online configuration dictionary having the following keys:
+
+            source = {
+
+                "sampling" : {
+                    "n" : int,
+                    "structure" : str,
+                    "node_states" : str | None,    
+                    "edge_states" : str | None,
+                    "positions" : str | None,
+                    "structure_kwargs" : {} | None,
+                    "node_state_kwargs" : {} | None,
+                    "edge_states_kwargs" : {} | None,
+                    "position_kwargs" : {} | None,
+                    "interpolation_method" : str | torch.Tensor | None,
+                },
+            
+                "C" : {
+                    "method" : str,
+                    "kwargs" : {},
+                },
+            }
+
+        More details on kwargs definition can be found at:
+            - "sampling" : graphtools.graphon.sample_graph
+            - "C" : graphtools.utils.matrices.py
+    target : list[Data]
+        Nonempty target dataset of undirected unweighted PyG Data graphs.
+        Both target graphs and any fixed source graphs must satisfy the following contract.
         The following attributes are expected for each graph:
             - num_nodes -> number of nodes
             - edge_index -> edge list of shape [2, num_edges]
@@ -134,7 +167,8 @@ def train_model(source: list[Data], target: list[Data], model: torch.nn.Module, 
         Model for velocity field and its optimizer.
     epochs, batch_size : int
         Specified number of epochs and batch size.
-        Each epoch visits all targets once and samples sources with replacement.
+        Each epoch visits all targets once. Fixed sources are sampled with
+        replacement; online sources are generated afresh for each batch.
     device : torch.device or str
         Device for coupling, preparation and neural computation.
     hungarian_kwargs : dict or None
@@ -182,13 +216,48 @@ def train_model(source: list[Data], target: list[Data], model: torch.nn.Module, 
     # PRELIMINARY SANITY CHECKS
     #==================================================
 
+    # Check source dataset nature
+    online = isinstance(source, dict)
+    if not online and not isinstance(source, list):
+        raise TypeError("source must be a dataset list or an online sampling dictionary")
+    if not isinstance(target, list):
+        raise TypeError("target must be a dataset list")
+
     # Sanity checks on the input parameters
     _validate_size(epochs, "epochs")
     _validate_size(batch_size, "batch_size")
     if grad_clip is not None and not 0 < grad_clip < float("inf"):
         raise ValueError("grad_clip must be finite and positive, or None")
-    if not source or not target:
+    if not target or (not online and not source):
         raise ValueError("source and target datasets must be nonempty")
+
+    if online:
+        if source.keys() - {"sampling", "C"}:
+            raise ValueError("Online source accepts sampling and C")
+        if not isinstance(source.get("sampling"), dict):
+            raise TypeError("Online source requires a sampling dictionary")
+        sampling = dict(source["sampling"])
+        _validate_size(sampling.get("n"), "source.sampling.n")
+        cost_options = source.get("C", "adjacency")
+        if isinstance(cost_options, str):
+            cost_options = {"method": cost_options}
+        if not isinstance(cost_options, dict):
+            raise TypeError("source.C must be a method string or a dictionary")
+        if cost_options.keys() - {"method", "kwargs"}:
+            raise ValueError("source.C accepts method and kwargs")
+        cost_methods = {
+            "adjacency": adjacency_matrix,
+            "laplacian": laplacian_matrix,
+            "jaccard": jaccard_similarity_matrix,
+            "inverse_shortest_path": inverse_shortest_path_matrix,
+        }
+        cost_method = cost_options.get("method", "adjacency")
+        if cost_method not in cost_methods:
+            raise ValueError(f"Unknown source.C method {cost_method!r}; choose from {tuple(cost_methods)}")
+        if not isinstance(cost_options.get("kwargs", {}), dict):
+            raise TypeError("source.C kwargs must be a dictionary")
+        cost_kwargs = dict(cost_options.get("kwargs", {}))
+        cost_builder = cost_methods[cost_method]
 
     # Check declared property options only, not the numerical values of the data.
     matrix_properties = getattr(model, "matrix_properties", None)
@@ -213,58 +282,12 @@ def train_model(source: list[Data], target: list[Data], model: torch.nn.Module, 
     
     # Check attributes presence
     interpolation_method = (feature_extraction_kwargs or {}).get("interpolation_method")
-    with tqdm(total=len(source) + len(target), desc="Checking input data validity",
+    datasets = (("target", target),) if online else (("source", source), ("target", target))
+    with tqdm(total=sum(len(dataset) for _, dataset in datasets), desc="Checking input data validity",
               ncols=120, dynamic_ncols=sys.stderr.isatty(), leave=True) as progress:
-        for dataset_name, dataset in (("source", source), ("target", target)):
+        for dataset_name, dataset in datasets:
             for index, graph in enumerate(dataset):
-                location = f"{dataset_name}[{index}]"
-                if getattr(graph, "num_nodes", None) is None:
-                    raise ValueError(f"{location} must have num_nodes available")
-                for attribute in ("C", "x", "edge_index", "edge_attr"):
-                    if not isinstance(getattr(graph, attribute, None), torch.Tensor):
-                        raise ValueError(f"{location} must have tensor attribute {attribute}")
-                # A supplied dense F already contains the pair features.
-                if interpolation_method is None and getattr(graph, "F", None) is None:
-                    missing = [name for name in ("missing_edge_index", "missing_edge_attr")
-                               if getattr(graph, name, None) is None]
-                    if missing:
-                        raise ValueError(
-                            f"{location} is missing {', '.join(missing)}: "
-                            "provide both missing-edge attributes or specify interpolation_method "
-                            "in feature_extraction_kwargs"
-                        )
-                # Supplied missing-edge data are preserved even when a policy is
-                # selected. Validate them before FGW, unless dense F takes precedence.
-                if (getattr(graph, "F", None) is None
-                        and getattr(graph, "missing_edge_index", None) is not None
-                        and getattr(graph, "missing_edge_attr", None) is not None):
-                    n = graph.num_nodes
-                    _validate_size(n, f"{location}.num_nodes")
-                    for indices, features in ((graph.edge_index, graph.edge_attr),
-                                              (graph.missing_edge_index, graph.missing_edge_attr)):
-                        if (not isinstance(indices, torch.Tensor) or indices.ndim != 2
-                                or indices.shape[0] != 2 or indices.dtype != torch.long):
-                            raise ValueError(f"{location}: edge indices must be long tensors of shape [2, E]")
-                        if (not isinstance(features, torch.Tensor) or features.ndim != 2
-                                or features.shape[0] != indices.shape[1] or features.shape[1] < 1):
-                            raise ValueError(f"{location}: edge features must have shape [E, d] aligned with indices")
-                        if ((indices < 0) | (indices >= n)).any():
-                            raise ValueError(f"{location}: edge indices must be between 0 and num_nodes - 1")
-                    if (graph.edge_attr.shape[1] != graph.missing_edge_attr.shape[1]
-                            or graph.edge_attr.dtype != graph.missing_edge_attr.dtype):
-                        raise ValueError(f"{location}: existing and missing edge features must share width and dtype")
-
-                    # Ordered-pair keys detect missing directions, duplicates and
-                    # overlap without allocating the dense [n, n, d] tensor.
-                    pair_indices = torch.cat((graph.edge_index,
-                                              graph.missing_edge_index.to(graph.edge_index.device)), dim=1)
-                    pair_keys = pair_indices[0] * n + pair_indices[1]
-                    if pair_keys.numel() != n * n or torch.unique(pair_keys).numel() != n * n:
-                        raise ValueError(
-                            f"{location}: existing and missing edges must cover every ordered node pair "
-                            "exactly once, including both directions and self-loops"
-                        )
-                    del pair_indices, pair_keys
+                _validate_training_graph(graph, f"{dataset_name}[{index}]", interpolation_method)
                 progress.update(1)
 
     # Sanity checks on the model and optimizer
@@ -283,6 +306,10 @@ def train_model(source: list[Data], target: list[Data], model: torch.nn.Module, 
         p.requires_grad and id(p) not in optimizer_parameters for p in parameters
     ):
         raise ValueError("Optimizer must reference the supplied model's trainable parameters")
+
+    if online:
+        sampling["device"] = requested_device
+        cost_kwargs.update(device=requested_device, sparse=False)
 
     #==================================================
     # HYPERPARAMETERS AND OPTIONS
@@ -323,7 +350,7 @@ def train_model(source: list[Data], target: list[Data], model: torch.nn.Module, 
         for epoch in progress:
             totals = {"total": 0.0, "flow_matching": 0.0, "endpoint": 0.0} # Total loss values are computed after each epoch
             processed_graphs = 0 # Store progressive count of processed graphs
-            batches = sample_batches(len(source), len(target), batch_size, **(batch_kwargs or {})) # Generate batches for the current epoch
+            batches = sample_batches(None if online else len(source), len(target), batch_size, **(batch_kwargs or {})) # Generate batches for the current epoch
         
             # Loop over each batch of source and target indices
             for source_indices, target_indices in batches:
@@ -332,9 +359,24 @@ def train_model(source: list[Data], target: list[Data], model: torch.nn.Module, 
                 # Extract batches
                 #--------------------------------------------------
 
-                source_batch = [source[i] for i in source_indices.tolist()] # Extract source graphs
                 target_batch = [target[i] for i in target_indices.tolist()] # Extract target graphs
                 count = len(target_batch) # Current batch size (possibly smaller than batch_size for the last batch)
+                if online:
+                    # No source pool: generate and validate a fresh batch for these targets.
+                    source_batch = []
+                    with torch.no_grad():
+                        for index in range(count):
+                            graph = sample_graph(**sampling)
+                            graph.C = cost_builder(graph, **cost_kwargs)
+                            for name in ("x", "edge_attr", "missing_edge_attr", "C"):
+                                value = getattr(graph, name, None)
+                                if isinstance(value, torch.Tensor) and value.is_floating_point():
+                                    graph[name] = value.to(dtype=dtype)
+                            _validate_training_graph(graph, f"online source[{index}]", interpolation_method)
+                            source_batch.append(graph)
+                    del graph, value
+                else:
+                    source_batch = [source[i] for i in source_indices.tolist()] # Extract source graphs
 
                 #--------------------------------------------------
                 # OT coupling and graph alignment

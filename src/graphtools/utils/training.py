@@ -72,7 +72,7 @@ def _rebuild_optimizer(optimizer_class, model, groups):
     return optimizer
 
 
-def sample_batches(source_size: int, target_size: int, batch_size: int,
+def sample_batches(source_size: int | None, target_size: int, batch_size: int,
                    shuffle: bool = True, generator: torch.Generator | None = None):
     """
     Sample batches of indices for training from a source and a target dataset. The output extracts all batches needed to 
@@ -81,8 +81,10 @@ def sample_batches(source_size: int, target_size: int, batch_size: int,
 
     Parameters
     ----------
-    source_size, target_size : int
-        Sizes of the source and target datasets.
+    source_size : int or None
+        Source dataset size. None yields no source indices, for online sampling.
+    target_size : int
+        Target dataset size.
     batch_size : int
         Number of target indices to include in each minibatch.
     shuffle : bool, optional
@@ -93,11 +95,12 @@ def sample_batches(source_size: int, target_size: int, batch_size: int,
     Returns
     -------
     generator
-        A generator that yields batches of indices.
+        Yields (source_indices, target_indices); source_indices is None in online mode.
     """
     # Sanity checks on the input sizes
-    for name, value in (("source_size", source_size), ("target_size", target_size),
-                        ("batch_size", batch_size)):
+    if source_size is not None:
+        _validate_size(source_size, "source_size")
+    for name, value in (("target_size", target_size), ("batch_size", batch_size)):
         _validate_size(value, name)
     
     # Sample target indices as a random permutation (or sequential sequence) of the total set of indices withoud replacement
@@ -108,7 +111,8 @@ def sample_batches(source_size: int, target_size: int, batch_size: int,
     for target_indices in indices.split(batch_size):
 
         # Sample source indices with replacement for each target batch
-        source_indices = torch.randint(source_size, (target_indices.numel(),), generator=generator)
+        source_indices = (None if source_size is None else
+                          torch.randint(source_size, (target_indices.numel(),), generator=generator))
 
         # yield instruction transforms the function into a generator, so we can avoid storring all batches from the beginning but at every epoch iteration the function returns the corresponding batch of indices using next()
         yield source_indices, target_indices

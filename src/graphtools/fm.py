@@ -56,7 +56,7 @@ class GraphFlow:
     dtype : torch.dtype, default = torch.float32
         Floating-point parameter dtype.
     optimizer : str, default = "adam"
-        Selected optimizer {adam, adamw, sgd, rmsprop or adagrad}. Optimizer kwargs can be specified in fit().
+        Selected optimizer {adam, adamw, sgd, rmsprop or adagrad}. Optimizer kwargs can be specified in fit() or transform().
     matrix_properties : dict or None
         Properties assumed for input matrices, available configurations are:
             - "A" -> "symmetric", "no_self_loops"
@@ -70,11 +70,11 @@ class GraphFlow:
     model_config : dict
         Architecture configuration used to reconstruct the predictor.
     optimizer : torch.optim.Optimizer
-        Optimizer attached to this model and retained across fit calls.
+        Optimizer attached to this model and retained across training calls.
     history : list
-        Epoch metrics to be populated by fit; initially empty.
+        Epoch metrics from fit/transform calls; initially empty.
     training_config : dict
-        Training settings to be populated by fit; initially empty.
+        Most recent fit/transform settings; initially empty.
     epochs_trained : int
         Number of completed training epochs; initially zero.
     """
@@ -149,7 +149,44 @@ class GraphFlow:
             self.optimizer.load_state_dict(state)
         return self
 
-    def fit(
+    def fit(self, source: dict, target, *, epochs: int, batch_size: int, **kwargs) -> list[dict[str, float | int]]:
+        """Train with fresh noise sampled for every target batch.
+
+        source contains sampling kwargs for graphon.sample_graph, including n,
+        under "sampling", and an optional "C" method string (adjacency by
+        default) or dictionary with method and kwargs. Missing-edge sampling is
+        configured in sampling; subsequent
+        feature_extraction_kwargs apply to both source and target.
+        Other training options are the same as transform(). Existing model and
+        optimizer states are retained, and epoch metrics are appended to history.
+
+        Example source configuration::
+
+            {"sampling": {"n": 100, "structure": "random",
+                          "node_states": "soft", "node_state_kwargs": {"K": 3},
+                          "edge_states": "continuous", "edge_states_kwargs": {"d": 2},
+                          "interpolation_method": "fill"},
+             "C": "adjacency"}
+        """
+        if not isinstance(source, dict):
+            raise TypeError("fit expects a source sampling dictionary; use transform for a source dataset")
+        return self._train(source, target, epochs=epochs, batch_size=batch_size, **kwargs)
+
+    def transform(self, source: list, target, *, epochs: int, batch_size: int, **kwargs) -> list[dict[str, float | int]]:
+        """Train a transport between fixed source and target datasets.
+
+        Source graphs are sampled with replacement; every target is visited once
+        per epoch. This method trains the model, rather than generating samples.
+        Options include optimizer_kwargs, hungarian_kwargs, alignment_kwargs,
+        resolve_sizes_kwargs, feature_extraction_kwargs, batch_kwargs, time_kwargs,
+        path_kwargs, loss_kwargs and grad_clip. Epoch metrics are returned and
+        appended to history; model and optimizer states persist across calls.
+        """
+        if not isinstance(source, list):
+            raise TypeError("transform expects a source dataset list; use fit for online sampling")
+        return self._train(source, target, epochs=epochs, batch_size=batch_size, **kwargs)
+
+    def _train(
         self, source, target, *, epochs: int, batch_size: int,
         optimizer_kwargs: dict | None = None,
         hungarian_kwargs: dict | None = None,
@@ -163,13 +200,15 @@ class GraphFlow:
         grad_clip: float | None = None,
     ) -> list[dict[str, float | int]]:
         """
-        Train the existing model and append epoch metrics to history. Multiple fit() calls modify the current state of the model,
-        so new training do not start from scratch.
+        Shared training implementation for fit() and transform(). Model and
+        optimizer states persist across calls; epoch metrics append to history.
 
         Parameters
         ----------
-        source, target : list[Data]
-            Nonempty datasets of undirected unweighted graphs passed as torch_geometric.data.Data objects. 
+        source : list[Data] or dict
+            Fixed dataset for transform(), or sampling configuration for fit().
+        target : list[Data]
+            Nonempty dataset of undirected unweighted PyG graphs.
             The following attributes are expected for each graph:
                 - num_nodes -> number of nodes
                 - edge_index -> edge list of shape [2, num_edges]
@@ -244,6 +283,8 @@ class GraphFlow:
         # Training configuration to be stored in the checkpoint (is not the parameter passed to train_model())
         config = deepcopy({
             "epochs": epochs, "batch_size": batch_size,
+            "online": isinstance(source, dict),
+            "source_config": source if isinstance(source, dict) else None,
             "device": str(self.device), "dtype": self.dtype,
             "optimizer": type(self.optimizer).__name__,
             "optimizer_reset": reset,

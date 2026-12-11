@@ -10,4 +10,4 @@ from ._validity.execution import (
     _class_probabilities,
 )
 
-from ._validity.flow_matching import _validate_endpoints
+from ._validity.flow_matching import _validate_endpoints, _validate_training_graph
