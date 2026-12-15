@@ -3,14 +3,14 @@ from copy import deepcopy
 import pytest
 import torch
 
-from graphtools import fm, graphon
+from graphtools import fm, sampling
 from graphtools._flow_matching import training
 from graphtools.utils.matrices import adjacency_matrix, laplacian_matrix
 from graphtools.utils.training import sample_batches
 
 
 def make_target(n):
-    graph = graphon.sample_graph(
+    graph = sampling.graphon(
         n, node_states="soft", node_state_kwargs={"K": 2},
         edge_states="continuous", edge_states_kwargs={"d": 1},
         interpolation_method="fill",
@@ -52,7 +52,7 @@ def test_online_sampling_partial_batches_and_continued_transform(monkeypatch, tm
     }
     original_config = deepcopy(source_config)
     generated, sizes = [], []
-    sampler = training.sample_graph
+    sampler = training.graphon
 
     def sample(**kwargs):
         graph = sampler(**kwargs)
@@ -72,7 +72,7 @@ def test_online_sampling_partial_batches_and_continued_transform(monkeypatch, tm
                  for a, b in zip(first, second)]
         return torch.eye(count), {"assignment": torch.arange(count), "node_couplings": plans}
 
-    monkeypatch.setattr(training, "sample_graph", sample)
+    monkeypatch.setattr(training, "graphon", sample)
     monkeypatch.setattr(training, "hungarian_coupling", matching)
     flow = fm.GraphFlow(2, 1, hidden_dim=4, num_layers=1, dtype=dtype)
     optimizer = flow.optimizer
@@ -121,7 +121,7 @@ def test_online_source_is_checked_before_coupling(monkeypatch):
     graph = make_target(3)
     del graph.missing_edge_attr
     del graph.missing_edge_index
-    monkeypatch.setattr(training, "sample_graph", lambda **kwargs: graph)
+    monkeypatch.setattr(training, "graphon", lambda **kwargs: graph)
 
     def unexpected_matching(*args, **kwargs):
         raise AssertionError("Invalid source reached coupling")

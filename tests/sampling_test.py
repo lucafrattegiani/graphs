@@ -2,8 +2,8 @@
 import pytest
 import torch
 
-from graphtools.graphon import sample_graph
-from graphtools.sampling import states
+from graphtools.sampling import graphon
+from graphtools._sampling import states
 
 
 CASES = [
@@ -20,7 +20,7 @@ DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 @pytest.mark.parametrize("device", DEVICES)
 def test_graph_edge_features(kind, kwargs, d, n, p, device):
     torch.manual_seed(41)
-    graph = sample_graph(n, device=device, structure_kwargs={"p": p},
+    graph = graphon(n, device=device, structure_kwargs={"p": p},
                          node_states="continuous", node_state_kwargs={"d": 2},
                          edge_states=kind, edge_states_kwargs=kwargs)
     assert "edge_states" not in graph
@@ -43,23 +43,23 @@ def test_graph_edge_features(kind, kwargs, d, n, p, device):
 
 
 def test_categorical_probabilities():
-    graph = sample_graph(4, structure_kwargs={"p": 1.},
+    graph = graphon(4, structure_kwargs={"p": 1.},
                          edge_states="hard", edge_states_kwargs={"K": 3, "p": [0., 1., 0.]})
     assert torch.equal(graph.edge_attr, torch.tensor([[0., 1., 0.]]).expand(12, -1))
 
 
 def test_optional_features_and_node_module():
-    graph = sample_graph(4)
+    graph = graphon(4)
     assert "edge_states" not in graph and graph.edge_attr is None and graph.x is None
     assert states.continuous_state(4, 2).shape == (4, 2)
     with pytest.raises(TypeError):
-        sample_graph(4, state="hard")
+        graphon(4, state="hard")
 
 
 @pytest.mark.parametrize("kwargs", [{"node_state_kwargs": []}, {"edge_states_kwargs": []}])
 def test_invalid_kwargs(kwargs):
     with pytest.raises(TypeError, match="dictionary"):
-        sample_graph(3, **kwargs)
+        graphon(3, **kwargs)
 
 
 @pytest.mark.parametrize("kind,kwargs", [("unknown", {}), ("hard", {"K": 0}),
@@ -67,12 +67,12 @@ def test_invalid_kwargs(kwargs):
                                           ("continuous", {"d": 0})])
 def test_invalid_generators_even_without_edges(kind, kwargs):
     with pytest.raises(ValueError):
-        sample_graph(1, edge_states=kind, edge_states_kwargs=kwargs)
+        graphon(1, edge_states=kind, edge_states_kwargs=kwargs)
 
 
 def test_shared_generator_parameters_and_batching():
     from torch_geometric.data import Batch
-    graphs = [sample_graph(n, structure_kwargs={"p": 1.},
+    graphs = [graphon(n, structure_kwargs={"p": 1.},
                           node_states="soft", node_state_kwargs={"K": 2, "concentration": [2., 3.]},
                           edge_states="continuous", edge_states_kwargs={"d": 2, "mean": torch.tensor([3., 5.]), "variance": 0.})
               for n in [1, 3, 5]]
@@ -89,7 +89,7 @@ def test_shared_generator_parameters_and_batching():
 @pytest.mark.parametrize("mode", ["unknown", False, 1])
 def test_invalid_interpolation_mode(mode):
     with pytest.raises(ValueError, match="interpolation_method"):
-        sample_graph(3, interpolation_method=mode)
+        graphon(3, interpolation_method=mode)
 
 
 @pytest.mark.parametrize("kind,kwargs,d", CASES)
@@ -100,9 +100,9 @@ def test_fill_preserves_topology_and_existing_features(kind, kwargs, d, n, p, de
     parameters = dict(n=n, device=device, structure_kwargs={"p": p},
                       edge_states=kind, edge_states_kwargs=kwargs)
     torch.manual_seed(42)
-    original = sample_graph(**parameters)
+    original = graphon(**parameters)
     torch.manual_seed(42)
-    filled = sample_graph(**parameters, interpolation_method="fill")
+    filled = graphon(**parameters, interpolation_method="fill")
     assert torch.equal(original.edge_index, filled.edge_index)
     assert torch.equal(original.edge_attr, filled.edge_attr)
     assert "missing_edge_attr" not in original
@@ -124,7 +124,7 @@ def test_fill_preserves_topology_and_existing_features(kind, kwargs, d, n, p, de
 
 
 def test_fill_without_states_is_noop():
-    graph = sample_graph(3, interpolation_method="fill")
+    graph = graphon(3, interpolation_method="fill")
     assert graph.edge_attr is None
     assert "missing_edge_index" not in graph
 
@@ -132,7 +132,7 @@ def test_fill_without_states_is_noop():
 def test_fill_parameters_and_batch_roundtrip():
     from torch_geometric.data import Batch
     from graphtools.metrics import edge_feature_tensor
-    graphs = [sample_graph(n, structure_kwargs={"p": 0.}, edge_states="continuous",
+    graphs = [graphon(n, structure_kwargs={"p": 0.}, edge_states="continuous",
                            edge_states_kwargs={"d": 2, "mean": torch.tensor([3., 5.]), "variance": 0.},
                            interpolation_method="fill") for n in (1, 3, 5)]
     for original, restored in zip(graphs, Batch.from_data_list(graphs).to_data_list()):
@@ -154,10 +154,10 @@ def test_shared_missing_edge_interpolation(method, n, p, device):
                       edge_states="soft", edge_states_kwargs={"K": 2},
                       positions="ring")
     torch.manual_seed(42)
-    original = sample_graph(**parameters)
+    original = graphon(**parameters)
     expected = interpolate_missing_edge_states(original, method=method, device=device)
     torch.manual_seed(42)
-    actual = sample_graph(**parameters, interpolation_method=method)
+    actual = graphon(**parameters, interpolation_method=method)
     for name in ("edge_index", "edge_attr", "missing_edge_index", "missing_edge_attr"):
         torch.testing.assert_close(actual[name], expected[name])
     torch.testing.assert_close(actual.x, original.x)
@@ -167,5 +167,36 @@ def test_shared_missing_edge_interpolation(method, n, p, device):
 
 def test_interpolation_tensor_width():
     with pytest.raises(ValueError, match="shape"):
-        sample_graph(3, edge_states="soft", edge_states_kwargs={"K": 2},
+        graphon(3, edge_states="soft", edge_states_kwargs={"K": 2},
                      interpolation_method=torch.ones(3))
+
+
+@pytest.mark.parametrize("structure", ["voronoi", "epsilon_voronoi"])
+@pytest.mark.parametrize("method", ["fill", "zero", "discrete"])
+def test_spatial_graph_connectivity_and_complete_states(structure, method):
+    from graphtools import sampling
+    from graphtools.builder import build_graph
+    from graphtools.utils.matrices import edge_feature_tensor
+
+    torch.manual_seed(17)
+    options = {"epsilon": 0.3} if structure == "epsilon_voronoi" else {}
+    graph = sampling.spatial_graph(
+        12, positions="bubbles", position_kwargs={"K": 3},
+        structure=structure, structure_kwargs=options,
+        node_states="soft", node_state_kwargs={"K": 3},
+        edge_states="soft", edge_states_kwargs={"K": 2},
+        interpolation_method=method,
+    )
+    expected = build_graph(graph.pos, method=structure, method_kwargs=options)
+    assert torch.equal(graph.edge_index, expected.edge_index)
+    assert graph.x.shape == (12, 3)
+    features = edge_feature_tensor(graph)
+    assert features.shape == (12, 12, 3 if method == "discrete" else 2)
+    torch.testing.assert_close(features, features.transpose(0, 1))
+
+
+def test_spatial_graph_requires_positions():
+    from graphtools.sampling import spatial_graph
+
+    with pytest.raises(ValueError, match="positions"):
+        spatial_graph(12)

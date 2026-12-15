@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from graphtools.sampling.states import soft_state, sample_states
+from graphtools._sampling.states import soft_state, sample_states
 
 
 def test_dirichlet_default_distribution():
@@ -73,9 +73,9 @@ def test_non_positive_definite_covariance():
 
 
 def test_covariance_in_graph_sampling():
-    from graphtools.graphon import sample_graph
+    from graphtools.sampling import graphon
     from graphtools.metrics import edge_feature_tensor
-    graph = sample_graph(5, structure_kwargs={"p": .5}, edge_states="continuous",
+    graph = graphon(5, structure_kwargs={"p": .5}, edge_states="continuous",
                          edge_states_kwargs={"d": 2, "mean": torch.zeros(2),
                                              "variance": torch.tensor([[1., .7], [.7, 2.]])},
                          interpolation_method="fill")

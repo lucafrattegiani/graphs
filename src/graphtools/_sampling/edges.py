@@ -35,7 +35,7 @@ def ring_graphon(x: torch.Tensor, y: torch.Tensor, sigma: float = 0.08) -> torch
 def sbm_graphon(x: torch.Tensor, y: torch.Tensor,
                 block_probs: torch.Tensor | None = None) -> torch.Tensor:
     """
-    Multi-community stochastic block model graphon.
+    Multi-community stochastic block model sampling.
 
     Parameters
     ----------
@@ -68,7 +68,7 @@ def sbm_graphon(x: torch.Tensor, y: torch.Tensor,
 #Bipartite
 def bipartite_graphon(x: torch.Tensor, y: torch.Tensor, p_between: float = 0.9, p_within: float = 0.05) -> torch.Tensor:
     """
-    Bipartite-like graphon. The interval [0, 1] is split into two parts. Nodes in different parts connect with high probability, while nodes in the same part 
+    Bipartite-like sampling. The interval [0, 1] is split into two parts. Nodes in different parts connect with high probability, while nodes in the same part 
     connect with low probability.
 
     Parameters

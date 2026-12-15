@@ -60,7 +60,7 @@ def test_jaccard_torch_matches_neighborhood_counting(device, sparse, case):
 @pytest.mark.parametrize("radius_polygon", [0., 1., 2.5])
 def test_bubbles_preserves_label_mapping(device, radius_polygon):
     """Interleaved and special labels map to the correct centers in node order."""
-    from graphtools.sampling import positions
+    from graphtools._sampling import positions
 
     assignments = torch.tensor([7, -1, 2, -2, 7, 2], device=device)
     result = positions.bubbles(6, communities=assignments, device=device,
@@ -74,7 +74,7 @@ def test_bubbles_preserves_label_mapping(device, radius_polygon):
 @pytest.mark.parametrize("radius_polygon", [0., 2.5])
 def test_bubbles_offsets_stay_in_disk(device, labels, radius_polygon):
     """Bubble offsets respect their radius independently of the polygon radius."""
-    from graphtools.sampling import positions
+    from graphtools._sampling import positions
 
     assignments = torch.tensor(labels, device=device)
     result = positions.bubbles(4, communities=assignments, device=device,
@@ -582,11 +582,11 @@ def test_prepare_batches_groups_by_support():
 @pytest.mark.parametrize("n,K", [(12, 3), (10, 3), (4, 1), (4, 4)])
 def test_bubbles_random_balanced_groups(device, n, K):
     """Random memberships occupy every bubble and differ in size by at most one."""
-    from graphtools import graphon
-    result = graphon.sample_positions(n, "bubbles", K=K, radius_bubble=0,
+    from graphtools import sampling
+    result = sampling.sample_positions(n, "bubbles", K=K, radius_bubble=0,
                                       radius_polygon=2.5, device=device)
     centers = (torch.zeros((1, 2), device=device) if K == 1
-               else graphon.polygonal(K, device=device, radius=2.5))
+               else sampling.polygonal(K, device=device, radius=2.5))
     membership = torch.cdist(result, centers).argmin(1)
     counts = torch.bincount(membership, minlength=K)
     expected = torch.full((K,), n // K, device=device)
@@ -596,19 +596,19 @@ def test_bubbles_random_balanced_groups(device, n, K):
 
 
 def test_sample_graph_bubbles_uses_external_or_computed_communities(monkeypatch):
-    """Only sample_graph computes communities, and explicit labels bypass clustering."""
-    from graphtools import graphon
+    """Only graphon computes communities, and explicit labels bypass clustering."""
+    from graphtools import sampling
     labels = torch.tensor([1, 0, 1, 0])
     calls = []
     def cluster(graph, **kwargs):
         calls.append(graph)
         return labels
-    monkeypatch.setattr(graphon, "spectral_clustering", cluster)
-    automatic = graphon.sample_graph(4, positions="bubbles", position_kwargs={"radius_bubble": 0, "radius_polygon": 2.5})
-    explicit = graphon.sample_graph(4, positions="bubbles",
+    monkeypatch.setattr(sampling, "spectral_clustering", cluster)
+    automatic = sampling.graphon(4, positions="bubbles", position_kwargs={"radius_bubble": 0, "radius_polygon": 2.5})
+    explicit = sampling.graphon(4, positions="bubbles",
                                     position_kwargs={"communities": labels, "radius_bubble": 0, "radius_polygon": 2.5})
     assert len(calls) == 1
-    expected = graphon.polygonal(2, radius=2.5)[labels]
+    expected = sampling.polygonal(2, radius=2.5)[labels]
     torch.testing.assert_close(automatic.pos, expected)
     torch.testing.assert_close(explicit.pos, expected)
     torch.testing.assert_close(labels, torch.tensor([1, 0, 1, 0]))

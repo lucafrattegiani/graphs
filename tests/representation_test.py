@@ -3,11 +3,11 @@ import torch
 from torch_geometric.data import Batch, Data
 
 from graphtools._opt.representation import extract_features
-from graphtools.graphon import sample_graph
+from graphtools.sampling import graphon
 
 
 def example(n=3):
-    return sample_graph(n, structure_kwargs={"p": .5}, node_states="soft",
+    return graphon(n, structure_kwargs={"p": .5}, node_states="soft",
                         node_state_kwargs={"K": 3}, edge_states="continuous",
                         edge_states_kwargs={"d": 2}, interpolation_method="fill")
 
@@ -158,7 +158,7 @@ def test_existing_missing_features_preserved():
 
 @pytest.mark.parametrize("n,p", [(1, 0.), (4, 0.), (4, 1.)])
 def test_imputation_edge_cases(n, p):
-    graph = sample_graph(n, structure_kwargs={"p": p}, node_states="soft", node_state_kwargs={"K": 2},
+    graph = graphon(n, structure_kwargs={"p": p}, node_states="soft", node_state_kwargs={"K": 2},
                          edge_states="soft", edge_states_kwargs={"K": 2})
     result = extract_features(graph, interpolation_method="discrete")
     assert result.F.shape == (n, n, 3)

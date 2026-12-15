@@ -152,7 +152,7 @@ class GraphFlow:
     def fit(self, source: dict, target, *, epochs: int, batch_size: int, **kwargs) -> list[dict[str, float | int]]:
         """Train with fresh noise sampled for every target batch.
 
-        source contains sampling kwargs for graphon.sample_graph, including n,
+        source contains sampling kwargs for sampling.graphon, including n,
         under "sampling", and an optional "C" method string (adjacency by
         default) or dictionary with method and kwargs. Missing-edge sampling is
         configured in sampling; subsequent

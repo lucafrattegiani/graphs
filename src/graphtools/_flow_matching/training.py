@@ -7,7 +7,7 @@ from torch_geometric.data import Data
 from ..validity import _validate_size, _validate_training_graph
 from ..utils.training import sample_batches
 from ..utils.efficiency import graph_size
-from ..graphon import sample_graph
+from ..sampling import graphon
 from ..utils.matrices import (
     adjacency_matrix, laplacian_matrix, jaccard_similarity_matrix,
     inverse_shortest_path_matrix,
@@ -152,7 +152,7 @@ def train_model(source: list[Data] | dict, target: list[Data], model: torch.nn.M
             }
 
         More details on kwargs definition can be found at:
-            - "sampling" : graphtools.graphon.sample_graph
+            - "sampling" : graphtools.sampling.graphon
             - "C" : graphtools.utils.matrices.py
     target : list[Data]
         Nonempty target dataset of undirected unweighted PyG Data graphs.
@@ -366,7 +366,7 @@ def train_model(source: list[Data] | dict, target: list[Data], model: torch.nn.M
                     source_batch = []
                     with torch.no_grad():
                         for index in range(count):
-                            graph = sample_graph(**sampling)
+                            graph = graphon(**sampling)
                             graph.C = cost_builder(graph, **cost_kwargs)
                             for name in ("x", "edge_attr", "missing_edge_attr", "C"):
                                 value = getattr(graph, name, None)
