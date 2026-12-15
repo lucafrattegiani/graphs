@@ -7,7 +7,7 @@ from torch_geometric.data import Data
 from ..validity import _validate_size, _validate_training_graph
 from ..utils.training import sample_batches
 from ..utils.efficiency import graph_size
-from ..sampling import graphon
+from ..sampling import graphon, spatial_graph
 from ..utils.matrices import (
     adjacency_matrix, laplacian_matrix, jaccard_similarity_matrix,
     inverse_shortest_path_matrix,
@@ -238,6 +238,14 @@ def train_model(source: list[Data] | dict, target: list[Data], model: torch.nn.M
             raise TypeError("Online source requires a sampling dictionary")
         sampling = dict(source["sampling"])
         _validate_size(sampling.get("n"), "source.sampling.n")
+        # Select once: the source structure stays fixed throughout training.
+        structure = sampling.get("structure", "random")
+        if structure in ("voronoi", "epsilon_voronoi"):
+            source_sampler = spatial_graph
+        elif structure in ("ring", "sbm", "random", "bipartite"):
+            source_sampler = graphon
+        else:
+            raise ValueError(f"Unknown sampling structure: {structure!r}")
         cost_options = source.get("C", "adjacency")
         if isinstance(cost_options, str):
             cost_options = {"method": cost_options}
@@ -366,7 +374,7 @@ def train_model(source: list[Data] | dict, target: list[Data], model: torch.nn.M
                     source_batch = []
                     with torch.no_grad():
                         for index in range(count):
-                            graph = graphon(**sampling)
+                            graph = source_sampler(**sampling)
                             graph.C = cost_builder(graph, **cost_kwargs)
                             for name in ("x", "edge_attr", "missing_edge_attr", "C"):
                                 value = getattr(graph, name, None)
