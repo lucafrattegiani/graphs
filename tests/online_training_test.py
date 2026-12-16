@@ -42,8 +42,9 @@ def test_online_sampling_partial_batches_and_continued_transform(monkeypatch, tm
     targets = [make_target(n) for n in (3, 4, 5)]
     before = [graph.clone() for graph in targets]
     source_config = {
+        "n": {"start": 4, "end": 4, "step": 1},
         "sampling": {
-            "n": 4, "structure": "random", "structure_kwargs": {"p": 0.5},
+            "structure": "random", "structure_kwargs": {"p": 0.5},
             "node_states": "soft", "node_state_kwargs": {"K": 2, "concentration": torch.ones(2)},
             "edge_states": "continuous", "edge_states_kwargs": {"d": 1},
             "interpolation_method": "fill",
@@ -96,7 +97,7 @@ def test_online_sampling_partial_batches_and_continued_transform(monkeypatch, tm
     flow.save(checkpoint)
     loaded = fm.GraphFlow.load(checkpoint)
     assert loaded.training_config["online"] is True
-    assert loaded.training_config["source_config"]["sampling"]["n"] == 4
+    assert loaded.training_config["source_config"]["n"] == {"start": 4, "end": 4, "step": 1}
     assert loaded.epochs_trained == 2
     for left, right in zip(flow.model.parameters(), loaded.model.parameters()):
         torch.testing.assert_close(left, right)
@@ -129,14 +130,15 @@ def test_online_source_is_checked_before_coupling(monkeypatch):
     monkeypatch.setattr(training, "hungarian_coupling", unexpected_matching)
     flow = fm.GraphFlow(2, 1, hidden_dim=4, num_layers=1)
     with pytest.raises(ValueError, match=r"online source\[0\].*missing"):
-        flow.fit({"sampling": {"n": 3}}, [make_target(3)], epochs=1, batch_size=1)
+        flow.fit({"n": {"start": 3, "end": 3, "step": 1}, "sampling": {}}, [make_target(3)], epochs=1, batch_size=1)
 
 
 def test_online_and_fixed_training_with_real_fgw():
     targets = [make_target(n) for n in (3, 4, 3)]
     source_config = {
+        "n": {"start": 4, "end": 4, "step": 1},
         "sampling": {
-            "n": 4, "node_states": "soft", "node_state_kwargs": {"K": 2},
+            "node_states": "soft", "node_state_kwargs": {"K": 2},
             "edge_states": "continuous", "edge_states_kwargs": {"d": 1},
             "interpolation_method": "fill",
         },

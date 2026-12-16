@@ -132,8 +132,13 @@ def train_model(source: list[Data] | dict, target: list[Data], model: torch.nn.M
 
             source = {
 
+                "n" : {
+                    "start" : int,
+                    "end" : int,
+                    "step" : int,
+                },
+
                 "sampling" : {
-                    "n" : int,
                     "structure" : str,
                     "node_states" : str | None,    
                     "edge_states" : str | None,
@@ -151,7 +156,8 @@ def train_model(source: list[Data] | dict, target: list[Data], model: torch.nn.M
                 },
             }
 
-        More details on kwargs definition can be found at:
+        Dictionary "n" on graph sizes requires to specify a minimum value, a maximum value and a progression step. For 
+        selecting a unique size, specify start = end. More details on kwargs definition can be found at:
             - "sampling" : graphtools.sampling.graphon
             - "C" : graphtools.utils.matrices.py
     target : list[Data]
@@ -232,12 +238,14 @@ def train_model(source: list[Data] | dict, target: list[Data], model: torch.nn.M
         raise ValueError("source and target datasets must be nonempty")
 
     if online:
-        if source.keys() - {"sampling", "C"}:
-            raise ValueError("Online source accepts sampling and C")
+        if source.keys() - {"n", "sampling", "C"}:
+            raise ValueError("Online source accepts n, sampling and C")
         if not isinstance(source.get("sampling"), dict):
             raise TypeError("Online source requires a sampling dictionary")
         sampling = dict(source["sampling"])
-        _validate_size(sampling.get("n"), "source.sampling.n")
+        # Build the allowed sizes once; each fresh graph draws independently
+        size_config = source["n"]
+        sizes = torch.arange(size_config["start"], size_config["end"] + 1, size_config["step"])
         # Select once: the source structure stays fixed throughout training.
         structure = sampling.get("structure", "random")
         if structure in ("voronoi", "epsilon_voronoi"):
@@ -374,7 +382,11 @@ def train_model(source: list[Data] | dict, target: list[Data], model: torch.nn.M
                     source_batch = []
                     with torch.no_grad():
                         for index in range(count):
-                            graph = source_sampler(**sampling)
+
+                            chosen = torch.randint(len(sizes), ()).item() # Sample a random size among the admitted ones
+                            n = sizes[chosen].item()
+
+                            graph = source_sampler(n = n, **sampling)
                             graph.C = cost_builder(graph, **cost_kwargs)
                             for name in ("x", "edge_attr", "missing_edge_attr", "C"):
                                 value = getattr(graph, name, None)
