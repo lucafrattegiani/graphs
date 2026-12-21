@@ -131,6 +131,27 @@ class GraphFlow:
         """
         return next(self.model.parameters()).dtype
 
+    def count_parameters(self, trainable_only: bool = False) -> int:
+        """Count parameters in the velocity model and all its submodules.
+
+        Parameters
+        ----------
+        trainable_only : bool, default = False
+            Count only parameters with requires_grad=True when enabled.
+
+        Returns
+        -------
+        int
+            Number of scalar parameter values, including weights and biases.
+            Shared parameters are counted once. Buffers and optimizer states
+            are excluded.
+        """
+        return sum(
+            parameter.numel()
+            for parameter in self.model.parameters()
+            if not trainable_only or parameter.requires_grad
+        )
+
     def to(self, device: torch.device | str | None = None,
            dtype: torch.dtype | None = None) -> "GraphFlow":
         """
