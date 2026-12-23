@@ -37,13 +37,10 @@ def test_grouping_pair_order_and_gradients(device, sizes, resolve):
 
 
 def test_invalid_pairs():
-    for source, target in (([], []), ([graph(2, 0)], []), ([graph(2, 0)], [graph(3, 0)])):
+    for source, target in (([], []), ([graph(2, 0)], []), ([], [graph(2, 0)]),
+                           ([graph(2, 0)], [graph(2, 0), graph(2, 0)])):
         with pytest.raises(ValueError):
             resolve_sizes(source, target)
-    incomplete = graph(2, 0)
-    del incomplete.F
-    with pytest.raises(ValueError, match="attributes"):
-        resolve_sizes([incomplete], [graph(2, 0)])
 
 
 @pytest.mark.parametrize("grad_clip", [None, 0.1])
@@ -93,6 +90,7 @@ def test_training_removes_matching_source_nodes_and_reports_warning(monkeypatch,
         torch.optim.SGD(model.parameters(), lr=0.01),
         epochs=1, batch_size=2, device="cpu",
         alignment_kwargs={"exclude_missing_edges": False},
+        graph_components={"x": [], "edge_attr": []},
         grad_clip=grad_clip,
     )
     assert len(history) == 1 and len(model.inputs) == 2

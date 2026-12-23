@@ -3,9 +3,54 @@
 from collections.abc import Sequence
 
 import torch
-from torch_geometric.data import Data
+from torch_geometric.data import Batch, Data
 
 from ..validity import _graph_device, _floating_dtype
+
+
+def extract_active_components(graph: Data, graph_components: dict | None = None) -> Data:
+    """Select active graph attributes without copying tensors or changing the input.
+
+    Parameters
+    ----------
+    graph : torch_geometric.data.Data
+        Single graph. Required attributes should be checked by the caller.
+    graph_components : dict | None, default = None
+        Attribute configuration with keys specifying the active components. 
+        Accepted values are: {"edge_index", "x", "edge_attr"} 
+
+    Returns
+    -------
+    torch_geometric.data.Data
+        New PyG Data container retaining:
+        - num_nodes, {edge_index or A} : required.
+        - C, h : required if present. 
+        - x : retained only when declared.
+        - edge_attr, F, missing_edge_index and missing_edge_attr : retained if required and if present.
+
+    """
+    # Sanity checks
+    if not isinstance(graph, Data) or isinstance(graph, Batch):
+        raise TypeError("graph must be a single torch_geometric.data.Data")
+    graph_components = {} if graph_components is None else graph_components
+    if not isinstance(graph_components, dict):
+        raise TypeError("graph_components must be a dictionary or None")
+
+    # Select attributes to retain
+    attributes = ["edge_index", "A", "C", "h"]
+    if "x" in graph_components: # Include node features if required
+        attributes.append("x")
+    if "edge_attr" in graph_components: # Include edge features if required
+        attributes.extend(("edge_attr", "F", "missing_edge_index", "missing_edge_attr"))
+
+    output = Data(num_nodes=graph.num_nodes) # Returned graph copy
+
+    # Loop over all existing attributes and retain the required ones only
+    for name in attributes:
+        value = getattr(graph, name, None)
+        if value is not None:
+            output[name] = value
+    return output
 
 
 def prepare_graph_fgw(graph: Data, alpha: float = 0.5, *,

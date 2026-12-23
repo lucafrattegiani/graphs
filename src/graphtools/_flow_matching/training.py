@@ -6,6 +6,7 @@ from torch_geometric.data import Data
 
 from ..validity import _validate_size, _validate_training_graph
 from ..utils.training import sample_batches
+from ..utils.preprocessing import extract_active_components
 from ..utils.efficiency import graph_size
 from ..sampling import graphon, spatial_graph
 from ..utils.matrices import (
@@ -33,13 +34,15 @@ def resolve_sizes_no_padding(source: list[Data], target: list[Data]
     Parameters
     ----------
     source, target : list[Data]
-        Equally sized lists of paired graphs with dense A [n,n],
-        x [n,k] and F [n,n,d]. Each pair source-target must already have matching shapes.
+        Nonempty, equally sized lists of validated and aligned graphs with
+        dense A [n,n] and optional x [n,k] and F [n,n,d]. All graphs must
+        contain the same components and feature widths. Each pair must
+        already have matching shapes.
 
     Returns
     -------
     tuple
-        Pair of lists of dictionaries with keys A, X and F holding stacked
+        Pair of lists of dictionaries with A and any present X/F holding stacked
         source and target tensors, ordered by increasing node count.
         Corresponding lists use the same groups and preserve pair order within
         each group.
@@ -47,28 +50,15 @@ def resolve_sizes_no_padding(source: list[Data], target: list[Data]
     if not source or len(source) != len(target):
         raise ValueError("source and target must be nonempty lists of equal length")
 
+    # Identify components to keep only on the first source graph
+    components = {"A": "A"}
+    if getattr(source[0], "x", None) is not None:
+        components["X"] = "x"
+    if getattr(source[0], "F", None) is not None:
+        components["F"] = "F"
+
     groups = {}
-    feature_widths = None
-    device = None
-    for index, (start, end) in enumerate(zip(source, target)): # Loop over each pair (source, target)
-        for graph in (start, end):
-            A, X, F = (getattr(graph, name, None) for name in ("A", "x", "F")) # Extract attribute matrices
-            # Sanity check on graph attributes
-            if not all(isinstance(value, torch.Tensor) for value in (A, X, F)):
-                raise ValueError("Each graph must have tensor attributes A, x and F")
-            if A.ndim != 2 or A.shape[0] != A.shape[1] or A.shape[0] == 0:
-                raise ValueError("A must have shape [n, n] with n > 0")
-            n = A.shape[0]
-            if X.ndim != 2 or X.shape[0] != n or F.ndim != 3 or F.shape[:2] != (n, n):
-                raise ValueError("x and F must have shapes [n, k] and [n, n, d]")
-            widths = (X.shape[-1], F.shape[-1])
-            if feature_widths is None:
-                feature_widths = widths
-            if widths != feature_widths or min(widths) < 1:
-                raise ValueError("Node and edge feature widths must be positive and agree across graphs")
-        if start.A.shape != end.A.shape:
-            raise ValueError(f"Source and target at index {index} must have the same graph size")
-        
+    for index, start in enumerate(source):
         # For every distinct graph size, create a list of corresponding indices belonging to such graph size
         groups.setdefault(start.A.shape[0], []).append(index)
 
@@ -80,7 +70,7 @@ def resolve_sizes_no_padding(source: list[Data], target: list[Data]
             # Append to the output lists of dictionaries the graph matrices with common sizes
             output.append({
                 key: torch.stack([getattr(graphs[i], attribute) for i in indices])
-                for key, attribute in (("A", "A"), ("X", "x"), ("F", "F"))
+                for key, attribute in components.items() # Append only declared components 
             })
     return source_groups, target_groups
 
@@ -91,8 +81,8 @@ def resolve_sizes(source: list[Data], target: list[Data], padding: bool = False)
     Parameters
     ----------
     source, target : list[Data]
-        Equally sized lists of paired graphs with dense A [n,n],
-        x [n,k] and F [n,n,d]. Each pair source-target must already have matching shapes.
+        Validated, filtered and aligned graph pairs, as required by
+        resolve_sizes_no_padding. A is required; x and F are optional.
     padding : bool, optional
         Deciding the padding policy.
         If False, graphs are grouped by their size and stacked without padding. 
@@ -101,7 +91,7 @@ def resolve_sizes(source: list[Data], target: list[Data], padding: bool = False)
     Returns
     -------
     tuple
-        Pair of lists of dictionaries with keys A, X and F holding stacked
+        Pair of lists of dictionaries with A and any present X/F holding stacked
         source and target tensors, ordered according to the selected method.
     """
     if padding:
@@ -121,7 +111,7 @@ def train_model(source: list[Data] | dict, target: list[Data], model: torch.nn.M
     *, epochs: int, batch_size: int, device: torch.device | str, hungarian_kwargs: dict | None = None, alignment_kwargs: dict | None = None,
     resolve_sizes_kwargs: dict | None = None, feature_extraction_kwargs: dict | None = None, batch_kwargs: dict | None = None,
     time_kwargs: dict | None = None, path_kwargs: dict | None = None, loss_kwargs: dict | None = None,
-    grad_clip: float | None = None) -> list[dict[str, float | int]]:
+    grad_clip: float | None = None, graph_components: dict | None = None) -> list[dict[str, float | int]]:
     """
     Velocity model training on source and target graph datasets.
 
@@ -237,12 +227,25 @@ def train_model(source: list[Data] | dict, target: list[Data], model: torch.nn.M
     if not target or (not online and not source):
         raise ValueError("source and target datasets must be nonempty")
 
+    # GraphFlow supplies the already resolved attribute selection.
+    graph_components = {} if graph_components is None else graph_components
+    validation = {
+        "graph_components": graph_components,
+        "node_dim": getattr(model, "node_dim", None),
+        "edge_dim": getattr(model, "edge_dim", None),
+    }
+
     if online:
         if source.keys() - {"n", "sampling", "C"}:
             raise ValueError("Online source accepts n, sampling and C")
         if not isinstance(source.get("sampling"), dict):
             raise TypeError("Online source requires a sampling dictionary")
         sampling = dict(source["sampling"])
+        # Ignore unused feature generators and their options without changing source.
+        if "x" not in graph_components:
+            sampling.update(node_states=None, node_state_kwargs={})
+        if "edge_attr" not in graph_components:
+            sampling.update(edge_states=None, edge_states_kwargs={}, interpolation_method=None)
         # Build the allowed sizes once; each fresh graph draws independently
         size_config = source["n"]
         sizes = torch.arange(size_config["start"], size_config["end"] + 1, size_config["step"])
@@ -303,7 +306,7 @@ def train_model(source: list[Data] | dict, target: list[Data], model: torch.nn.M
               ncols=120, dynamic_ncols=sys.stderr.isatty(), leave=True) as progress:
         for dataset_name, dataset in datasets:
             for index, graph in enumerate(dataset):
-                _validate_training_graph(graph, f"{dataset_name}[{index}]", interpolation_method)
+                _validate_training_graph(graph, f"{dataset_name}[{index}]", interpolation_method, **validation)
                 progress.update(1)
 
     # Sanity checks on the model and optimizer
@@ -333,6 +336,9 @@ def train_model(source: list[Data] | dict, target: list[Data], model: torch.nn.M
 
     # Hungarian coupling
     matching = dict(hungarian_kwargs or {}) # Copy user-specified options
+    # Without node features, matching uses the purely structural GW objective
+    if "x" not in graph_components:
+        matching["alpha"] = 1.0
     matching.update(device=requested_device, return_node_couplings=True) # Add unmutable options
     matching.setdefault("verbose", False) # Default to not verbose
 
@@ -392,7 +398,7 @@ def train_model(source: list[Data] | dict, target: list[Data], model: torch.nn.M
                                 value = getattr(graph, name, None)
                                 if isinstance(value, torch.Tensor) and value.is_floating_point():
                                     graph[name] = value.to(dtype=dtype)
-                            _validate_training_graph(graph, f"online source[{index}]", interpolation_method)
+                            _validate_training_graph(graph, f"online source[{index}]", interpolation_method, **validation)
                             source_batch.append(graph)
                     del graph, value
                 else:
@@ -403,6 +409,8 @@ def train_model(source: list[Data] | dict, target: list[Data], model: torch.nn.M
                 #--------------------------------------------------
 
                 with torch.no_grad(): # Disable autograd in the following block for memory saving
+                    source_batch = [extract_active_components(graph, graph_components) for graph in source_batch]
+                    target_batch = [extract_active_components(graph, graph_components) for graph in target_batch]
                     W, info = hungarian_coupling(source_batch, target_batch, **matching) # OT coupling
                     # Keep only the assignment and selected node transport plans.
                     del W
@@ -427,12 +435,16 @@ def train_model(source: list[Data] | dict, target: list[Data], model: torch.nn.M
                             keep[removed_nodes.to(start.A.device)] = False
 
                             # Remove excluded nodes
-                            source_prepared[index] = Data(
+                            reduced = Data(
                                 num_nodes=start.num_nodes - removed_nodes.numel(),
                                 A=start.A[keep][:, keep],
-                                x=start.x[keep],
-                                F=start.F[keep][:, keep],
                             )
+                            if getattr(start, "x", None) is not None:
+                                reduced.x = start.x[keep]
+                            if getattr(start, "F", None) is not None:
+                                reduced.F = start.F[keep][:, keep]
+                            source_prepared[index] = reduced # Re-insert the graph with removed nodes
+                            del reduced
 
                             # Notify zer-mass node removal
                             tqdm.write(
@@ -471,9 +483,9 @@ def train_model(source: list[Data] | dict, target: list[Data], model: torch.nn.M
                     with torch.no_grad():
                         t = sample_time(group_size, **timing) # Time coordinate
                         state = {key: probability_path(start[key], end[key], t, **(path_kwargs or {}))
-                                 for key in ("A", "X", "F")} # Time t interpolation of all graphs in the batch 
+                                 for key in start} # Time t interpolation of all graphs in the batch
                         truth = {key: vector_field(start[key], end[key], t, **(path_kwargs or {}))
-                                 for key in ("A", "X", "F")} # Real time t vector field of all graphs in the batch
+                                 for key in start} # Real time t vector field of all graphs in the batch
 
                     # Compute vector field approximation
                     prediction = model(**state, t=t)

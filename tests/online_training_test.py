@@ -75,7 +75,8 @@ def test_online_sampling_partial_batches_and_continued_transform(monkeypatch, tm
 
     monkeypatch.setattr(training, "graphon", sample)
     monkeypatch.setattr(training, "hungarian_coupling", matching)
-    flow = fm.GraphFlow(2, 1, hidden_dim=4, num_layers=1, dtype=dtype)
+    flow = fm.GraphFlow(2, 1, hidden_dim=4, num_layers=1, dtype=dtype,
+                        graph_components={"x": [], "edge_attr": []})
     optimizer = flow.optimizer
     records = flow.fit(source_config, targets, epochs=2, batch_size=2, grad_clip=1.,
                        batch_kwargs={"shuffle": False}, alignment_kwargs={"exclude_missing_edges": False})
@@ -128,7 +129,8 @@ def test_online_source_is_checked_before_coupling(monkeypatch):
         raise AssertionError("Invalid source reached coupling")
 
     monkeypatch.setattr(training, "hungarian_coupling", unexpected_matching)
-    flow = fm.GraphFlow(2, 1, hidden_dim=4, num_layers=1)
+    flow = fm.GraphFlow(2, 1, hidden_dim=4, num_layers=1,
+                        graph_components={"x": [], "edge_attr": []})
     with pytest.raises(ValueError, match=r"online source\[0\].*missing"):
         flow.fit({"n": {"start": 3, "end": 3, "step": 1}, "sampling": {}}, [make_target(3)], epochs=1, batch_size=1)
 
@@ -144,7 +146,8 @@ def test_online_and_fixed_training_with_real_fgw():
         },
         "C": "adjacency",
     }
-    flow = fm.GraphFlow(2, 1, hidden_dim=4, num_layers=1)
+    flow = fm.GraphFlow(2, 1, hidden_dim=4, num_layers=1,
+                        graph_components={"x": [], "edge_attr": []})
     options = {
         "hungarian_kwargs": {"reg": 1., "max_iter": 4, "max_iter_inner": 50,
                              "pair_batch_size": 2, "verbose": False},

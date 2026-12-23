@@ -42,8 +42,10 @@ class GraphFlow:
 
     Parameters
     ----------
-    node_dim, edge_dim : int
-        Node and edge feature widths, independent of graph size.
+    node_dim, edge_dim : int | None, default = None
+        Feature widths required only when x or edge_attr is declared in
+        graph_components. Dimensions for excluded components are ignored
+        and stored as None in model_config.
     hidden_dim : int, default = 64
         Common latent width of node, edge and time embeddings.
     num_layers : int, default = 3
@@ -57,11 +59,15 @@ class GraphFlow:
         Floating-point parameter dtype.
     optimizer : str, default = "adam"
         Selected optimizer {adam, adamw, sgd, rmsprop or adagrad}. Optimizer kwargs can be specified in fit() or transform().
-    matrix_properties : dict or None
-        Properties assumed for input matrices, available configurations are:
-            - "A" -> "symmetric", "no_self_loops"
-            - "X" -> "soft"
-            - "F" -> "symmetric", "antisymmetric", "no_self_loops"
+    graph_components : dict or None
+        Attribute names mapped to lists of structural properties. None selects
+        topology alone. edge_index is always included; x and edge_attr are
+        included only when declared, even with an empty property list.
+
+        Examples: GraphFlow() creates a topology-only model;
+        GraphFlow(node_dim=5, graph_components={"x": ["soft"]}) also models
+        node features; GraphFlow(edge_dim=3, graph_components={"edge_attr": []})
+        also models edge features.
 
     Attributes
     ----------
@@ -69,6 +75,10 @@ class GraphFlow:
         Trainable neural velocity predictor for graph-structured data.
     model_config : dict
         Architecture configuration used to reconstruct the predictor.
+    graph_components : dict
+        Graph components configuration {edge_index, and optional x, edge_attr}.
+    matrix_properties : dict
+        Derived internal component's properties.
     optimizer : torch.optim.Optimizer
         Optimizer attached to this model and retained across training calls.
     history : list
@@ -79,16 +89,55 @@ class GraphFlow:
         Number of completed training epochs; initially zero.
     """
 
-    def __init__(self, node_dim: int, edge_dim: int, hidden_dim: int = 64,
+    def __init__(self, node_dim: int | None = None, edge_dim: int | None = None, hidden_dim: int = 64,
                  num_layers: int = 3, mlp_kwargs: dict | None = None,
                  device: torch.device | str = "cpu",
                  dtype: torch.dtype = torch.float32,
                  optimizer: str = "adam",
-                 matrix_properties: dict | None = None):
+                 graph_components: dict | None = None):
 
         # Sanity checks on specified type
         if not isinstance(dtype, torch.dtype) or not dtype.is_floating_point:
             raise TypeError("dtype must be a floating-point torch.dtype")
+
+        # ---------------------------------------- Graph components management ----------------------------------------
+
+        # Default value requires adjacency matrix at least
+        if graph_components is None:
+            graph_components = {} 
+        if not isinstance(graph_components, dict):
+            raise TypeError("graph_components must be a dictionary or None")
+        self.graph_components = {"edge_index": []}
+
+        # Mapping between Data PyG object attribute names and matrices's names
+        names = {"edge_index": "A", "x": "X", "edge_attr": "F"}
+
+        # Allowed matrix properties
+        allowed = {
+            "edge_index": {"symmetric", "antisymmetric", "no_self_loops"},
+            "x": {"soft"},
+            "edge_attr": {"symmetric", "antisymmetric", "no_self_loops"},
+        }
+
+        # Sanity checks
+        if graph_components.keys() - names.keys():
+            raise ValueError(f"graph_components keys must be chosen from {tuple(names)}")
+
+        # Store graph components and sanity checks
+        self.graph_components.update(deepcopy(graph_components))
+        for attribute, properties in self.graph_components.items():
+            if not isinstance(properties, list):
+                raise TypeError(f"graph_components[{attribute!r}] must be a list of property names")
+            if any(not isinstance(name, str) or name not in allowed[attribute] for name in properties):
+                raise ValueError(f"Properties for {attribute} must be chosen from {sorted(allowed[attribute])}")
+            if "symmetric" in properties and "antisymmetric" in properties:
+                raise ValueError(f"{attribute} cannot declare both symmetric and antisymmetric")
+
+        # Extract properties with respect to matrice's names (A, X, F)
+        matrix_properties = {
+            names[attribute]: self.graph_components[attribute].copy()
+            for attribute in names if attribute in self.graph_components
+        }
         
         # Store current model configuration specified in input
         self.model_config = deepcopy({
@@ -97,11 +146,16 @@ class GraphFlow:
             "hidden_dim": hidden_dim,
             "num_layers": num_layers,
             "mlp_kwargs": mlp_kwargs,
-            "matrix_properties": matrix_properties,
+            "graph_components": self.graph_components,
         })
 
         # Initialize the model for the field approximation
-        self.model = GraphVelocityField(**deepcopy(self.model_config)).to(device=device, dtype=dtype)
+        velocity_config = deepcopy(self.model_config)
+        velocity_config.pop("graph_components")
+        self.model = GraphVelocityField(**velocity_config, matrix_properties=matrix_properties).to(device=device, dtype=dtype)
+        
+        # Record the effective widths resolved by the velocity model (GraphVelocityField already handles cases when X or F are not included, returning None)
+        self.model_config.update(node_dim=self.model.node_dim, edge_dim=self.model.edge_dim)
 
         # Optimizer selection
         if optimizer not in _OPTIMIZERS:
@@ -114,7 +168,7 @@ class GraphFlow:
 
     @property
     def matrix_properties(self) -> dict:
-        """Declared matrix properties used by the underlying velocity model."""
+        """Internal (A, X, F) configuration derived from graph_components."""
         return self.model.matrix_properties
 
     @property
@@ -235,8 +289,8 @@ class GraphFlow:
             The following attributes are expected for each graph:
                 - num_nodes -> number of nodes
                 - edge_index -> edge list of shape [2, num_edges]
-                - x -> node features of shape [num_nodes, node_dim]
-                - edge_attr -> edge features of shape [num_edges, edge_dim]
+                - x -> node features [num_nodes, node_dim], only when declared
+                - edge_attr -> edge features [num_edges, edge_dim], only when declared
                 - C -> structural cost matrix of shape [num_nodes, num_nodes]
         epochs, batch_size : int
             Specified number of epochs and batch size.
@@ -321,7 +375,8 @@ class GraphFlow:
         # Model training with specified kwargs
         records = train_model(
             source, target, self.model, self.optimizer,
-            epochs=epochs, batch_size=batch_size, device=self.device, **kwargs,
+            epochs=epochs, batch_size=batch_size, device=self.device,
+            graph_components=self.graph_components, **kwargs,
         ) # Records contains metrics for each epoch, starting from the last one trained (0 in the first call, self.epochs_trained in subsequent calls)
 
         records = [{**record, "epoch": self.epochs_trained + record["epoch"]} for record in records] # Rename the epochs count in the correct way
@@ -428,30 +483,15 @@ class GraphFlow:
             If None, the dtype stored in the checkpoint is used.
         """
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-        optimizer_config = checkpoint.get("optimizer_config", {"name": "adam", "kwargs": {}})
+        optimizer_config = checkpoint["optimizer_config"]
         model_config = deepcopy(checkpoint["model_config"])
-        # Accept the previous parameter name when loading existing checkpoints.
-        # Property values still follow the new contract (e.g. soft, not zero_sum).
-        if "outputprocessing" in model_config:
-            model_config["matrix_properties"] = model_config.pop("outputprocessing")
         flow = cls(**model_config, device=device,
                    optimizer=optimizer_config["name"],
                    dtype=checkpoint["dtype"] if dtype is None else dtype)
-        # Older checkpoints stored output heads as Linear, rather than Sequential.
-        state_dict = dict(checkpoint["model_state_dict"])
-        for head in ("node_head", "edge_head", "adjacency_head"):
-            for parameter in ("weight", "bias"):
-                old_key = f"{head}.{parameter}"
-                if old_key in state_dict:
-                    state_dict[f"{head}.0.{parameter}"] = state_dict.pop(old_key)
-        flow.model.load_state_dict(state_dict)
-        state = checkpoint.get("optimizer_state_dict")
-        if state is not None:
-            flow.optimizer = _rebuild_optimizer(type(flow.optimizer), flow.model, state["param_groups"])
-            flow.optimizer.load_state_dict(state)
-        elif optimizer_config.get("kwargs"):
-            # Older checkpoints contain settings but no accumulated optimizer state.
-            flow.optimizer = type(flow.optimizer)(flow.model.parameters(), **optimizer_config["kwargs"])
+        flow.model.load_state_dict(checkpoint["model_state_dict"])
+        state = checkpoint["optimizer_state_dict"]
+        flow.optimizer = _rebuild_optimizer(type(flow.optimizer), flow.model, state["param_groups"])
+        flow.optimizer.load_state_dict(state)
 
         flow.history = checkpoint["history"]
         flow.training_config = checkpoint["training_config"]

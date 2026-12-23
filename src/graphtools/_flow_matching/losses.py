@@ -20,27 +20,36 @@ def flow_matching_loss(prediction: Mapping[str, torch.Tensor], target: Mapping[s
     Parameters
     ----------
     prediction, target : mapping
-        Dictionaries with batched tensors A [B,N,N], X [B,N,d_x] and F [B,N,N,d_f].
+        Dictionaries containing the same nonempty set of active components: A
+        [B,N,N], optional X [B,N,d_x] and optional F [B,N,N,d_f].
     lambda_A, lambda_X, lambda_F : float, default = 1
         Relative weights of adjacency, node and edge velocity errors.
+        Weights of absent components are ignored.
     reduction : {"mean", "sum", "none"}, default = "mean"
         Reduction over graphs after averaging entries within each component.
 
     Returns
     -------
     torch.Tensor
-        Weighted sum of the three component MSEs, reduced over graphs.
+        Weighted sum of the active component MSEs, reduced over graphs.
+        No additional normalization by the number of components is applied.
         Full pair matrices are used, including diagonal entries and states
         for missing edges. For symmetric tensors, both directions count.
     """
     # Sanity checks
     if reduction not in ("mean", "sum", "none"):
         raise ValueError("reduction must be 'mean', 'sum', or 'none'")
+    if not prediction or prediction.keys() != target.keys():
+        raise ValueError("Prediction and target must contain the same nonempty set of components")
+    components = {"A": (lambda_A, 3), "X": (lambda_X, 3), "F": (lambda_F, 4)}
+    if prediction.keys() - components.keys(): # Keys found in "prediction" but not in "components"
+        raise ValueError("Loss components must be chosen from A, X and F")
     batch_size = None
     per_graph = None
 
     # Compute weighted MSE for each component
-    for key, weight, ndim in (("A", lambda_A, 3), ("X", lambda_X, 3), ("F", lambda_F, 4)):
+    for key in prediction: # Iterate over active components
+        weight, ndim = components[key]
 
         # Dimensionality and shape checks
         predicted, expected = prediction[key], target[key]
@@ -51,7 +60,7 @@ def flow_matching_loss(prediction: Mapping[str, torch.Tensor], target: Mapping[s
         if batch_size is None:
             batch_size = predicted.shape[0]
         if predicted.shape[0] != batch_size:
-            raise ValueError("A, X and F must have the same batch size")
+            raise ValueError("All loss components must have the same batch size")
 
         # Compute weighted MSE averaged over entries for each graph
         error = (predicted - expected).square().flatten(start_dim=1).mean(dim=1)
@@ -77,15 +86,18 @@ def endpoint_loss(prediction: Mapping[str, torch.Tensor], interpolation: Mapping
     Parameters
     ----------
     prediction : mapping
-        Predicted velocities with keys A [B,N,N], X [B,N,d_x], F [B,N,N,d_f].
+        Predicted velocities with A [B,N,N], optional X [B,N,d_x] and
+        optional F [B,N,N,d_f].
     interpolation : mapping
         Graph state at time t, with the same keys and shapes as prediction.
     target : mapping
-        Target graph components at time 1, not target velocities.
+        Target graph components at time 1, not target velocities. Prediction,
+        interpolation and target must contain the same nonempty component set.
     t : float or torch.Tensor
         Shared scalar time or one time per graph, with shape [B].
     lambda_A, lambda_X, lambda_F : float, default = 1
-        Relative weights of the three endpoint reconstruction errors.
+        Relative weights of endpoint reconstruction errors. Weights of absent
+        components are ignored.
     reduction : {"mean", "sum", "none"}, default = "mean"
         Reduction over graphs after averaging entries within each component.
 
@@ -95,9 +107,13 @@ def endpoint_loss(prediction: Mapping[str, torch.Tensor], interpolation: Mapping
         Weighted endpoint MSE, scalar or shape [B] when reduction="none".
         Gradients propagate through the reconstructed endpoints.
     """
-    # Compute endpoints predictions
+    if (not prediction or prediction.keys() != interpolation.keys()
+            or prediction.keys() != target.keys()):
+        raise ValueError("Prediction, interpolation and target must contain the same nonempty set of components")
+
+    # Compute endpoint predictions only for the components provided.
     endpoints = {}
-    for key in ("A", "X", "F"):
+    for key in prediction:
         state, velocity = interpolation[key], prediction[key]
         if state.shape != velocity.shape:
             raise ValueError(f"{key} interpolation and predicted velocity shapes must match")

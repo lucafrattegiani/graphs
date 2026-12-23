@@ -199,8 +199,9 @@ class GraphVelocityField(nn.Module):
 
     Parameters
     ----------
-    node_dim, edge_dim : int
-        Input/output feature widths for node and edge features, independent of graph size.
+    node_dim, edge_dim : int | None, default = None
+        Input/output feature widths, required only when node attributes or edge attributes are declared
+        in matrix_properties. Dimensions for absent components are ignored.
     hidden_dim : int, default = 64
         Shared latent width H, including the time embedding.
     num_layers : int, default = 3
@@ -227,27 +228,37 @@ class GraphVelocityField(nn.Module):
         applied after the projection and before structural output processing.
         Omitting activation uses SiLU for hidden layers and a linear output.
         Explicit lists must contain one entry per linear layer, including output.
+        Settings for absent modules (node_encoder/node_head without X, and
+        edge_head without F) are ignored.
     matrix_properties : dict or None
-        Properties assumed for source and target matrices. X supports "soft";
-        A and F support "symmetric", "antisymmetric" and "no_self_loops".
-        Values may be strings, lists or None. None defaults to symmetric A;
-        {} declares no properties. Soft X enforces zero-sum node velocities.
-        no_self_loops is stored for future generation, without zeroing predicted
-        diagonals. Input properties are assumed, not numerically validated.
+        Active dense components and their properties. Allowed keys are:
+            - A: graph adjacency matrix. Always included. Supports {"symmetric", "antisymmetric", "no_self_loops"}.
+            - X: node state matrix. Optional. Supports {"soft"}.
+            - F: edge state matrix. Optional.
     """
 
-    def __init__(self, node_dim: int, edge_dim: int, hidden_dim: int = 64,
+    def __init__(self, node_dim: int | None = None, edge_dim: int | None = None, hidden_dim: int = 64,
                  num_layers: int = 3, mlp_kwargs: dict | None = None,
                  matrix_properties: dict | None = None):
         super().__init__()
 
-        # Sanity checks on input dimensions
-        for name, value in (("node_dim", node_dim), ("edge_dim", edge_dim),
-                            ("hidden_dim", hidden_dim), ("num_layers", num_layers)):
+        # Matrix properties management
+        self.matrix_properties = deepcopy({} if matrix_properties is None else matrix_properties) # Assign the attribute if provided
+        if self.matrix_properties.keys() - {"A", "X", "F"}: # Check key's validity
+            raise ValueError("matrix_properties keys must be chosen from A, X and F")
+        self.matrix_properties.setdefault("A", []) # Default: adjacency matrix is required
+
+        # Encoder dimensions validation
+        for name, value in (("hidden_dim", hidden_dim), ("num_layers", num_layers)):
             _validate_size(value, name)
-        self.node_dim = node_dim # Node feature dimension
-        self.edge_dim = edge_dim # Edge feature dimension
-        self.matrix_properties = deepcopy({"A": ["symmetric"]} if matrix_properties is None else matrix_properties)
+        if "X" in self.matrix_properties:
+            _validate_size(node_dim, "node_dim")
+        if "F" in self.matrix_properties:
+            _validate_size(edge_dim, "edge_dim")
+
+        self.hidden_dim = hidden_dim # Hidden dimensions
+        self.node_dim = node_dim if "X" in self.matrix_properties else None # Input dimensions of node state encoder
+        self.edge_dim = edge_dim if "F" in self.matrix_properties else None # Input dimensions of edge state encoder
 
         # Configuration for MLP sub-modules
         config = { # Set default status -> 1 hidden layer with hidden_dim width (can be overwritten by user-specified mlp_kwargs)
@@ -267,6 +278,9 @@ class GraphVelocityField(nn.Module):
         for name, options in (mlp_kwargs or {}).items():
             if name not in config: # Signal non-existing MLP component
                 raise ValueError(f"Unknown MLP component {name!r}")
+            if ((name in ("node_encoder", "node_head") and self.node_dim is None)
+                    or (name == "edge_head" and self.edge_dim is None)):
+                continue  # Keep shared configurations usable with fewer components
             if name in ("node_head", "edge_head", "adjacency_head") and options.keys() - {"activation"}:
                 raise ValueError(f"{name} only accepts activation; projection dimensions are fixed")
             # Accept previous single-string head settings as a one-entry list.
@@ -276,56 +290,78 @@ class GraphVelocityField(nn.Module):
 
         # Encoder modules
         self.time_encoder = mlp(1, hidden_dim, **config["time"]) # Time encoder module output_dim -> H
-        self.node_encoder = mlp(node_dim, hidden_dim, **config["node_encoder"]) # Node encoder module output_dim -> H
-        self.edge_encoder = mlp(edge_dim + 1, hidden_dim, **config["edge_encoder"]) # Edge encoder module output_dim -> H
+
+        # Set edge-node encoders according to specified graph components
+        self.node_encoder = (mlp(self.node_dim, hidden_dim, **config["node_encoder"])
+                             if self.node_dim is not None else None) # None if X is not included
+        self.edge_encoder = mlp((self.edge_dim or 0) + 1, hidden_dim, **config["edge_encoder"]) # None if F is not included
 
         # Velocity field layers (config specifies variations in the MLP sub-modules for each layer)
         self.layers = nn.ModuleList([
             EdgeAwareAttentionLayer(hidden_dim, config) for _ in range(num_layers)
         ])
 
-        # Fixed output projections; only the activation is user-configurable.
-        self.node_head = mlp(hidden_dim, node_dim, hidden_dims=[], **config["node_head"])
-        self.edge_head = mlp(hidden_dim, edge_dim, hidden_dims=[], **config["edge_head"])
+        # Decoder modules
+        self.node_head = (mlp(hidden_dim, self.node_dim, hidden_dims=[], **config["node_head"])
+                          if self.node_dim is not None else None) # None if X is not included
+        self.edge_head = (mlp(hidden_dim, self.edge_dim, hidden_dims=[], **config["edge_head"])
+                          if self.edge_dim is not None else None) # None if F is not included
         self.adjacency_head = mlp(hidden_dim, 1, hidden_dims=[], **config["adjacency_head"])
 
-    def forward(self, A: torch.Tensor, X: torch.Tensor, F: torch.Tensor,
-                t: float | torch.Tensor) -> dict[str, torch.Tensor]:
+    def forward(self, A: torch.Tensor, X: torch.Tensor | None = None, F: torch.Tensor | None = None,
+                t: float | torch.Tensor | None = None) -> dict[str, torch.Tensor]:
         """
-        Computes approximation of the velocity field for all graph components:
-
-        GraphVelocityField(A, X, F, t) -> (dA/dt, dX/dt, dF/dt)
+        Approximate the velocity field for the declared graph components.
 
         Parameters
         ----------
         A : torch.Tensor
             Adjacency matrix of shape [B, N, N] or [N, N] for a single graph.
-        X : torch.Tensor
-            Node feature matrix of shape [B, N, node_dim] or [N, node_dim]
-        F : torch.Tensor
-            Edge feature tensor of shape [B, N, N, edge_dim] or [N, N, edge_dim]
+        X : torch.Tensor | None
+            Node features [B, N, node_dim] or [N, node_dim]. Required only
+            when X is active; otherwise omit it.
+        F : torch.Tensor | None
+            Edge features [B, N, N, edge_dim] or [N, N, edge_dim]. Required
+            only when F is active; otherwise omit it.
         t : float or torch.Tensor
-            Time coordinates, either a scalar or a tensor of shape [B] for batch processing.
+            Required time coordinates, either a scalar or a tensor of shape
+            [B]. Remember to always specify the name of this parameter when calling the forward method!
 
         Returns
         -------
         dict[str, torch.Tensor]
-            Dictionary containing the velocity fields for adjacency, node features and edge features:
+            Dictionary containing A and only the active optional velocities:
             - "A": Adjacency velocity of shape [B, N, N] or [N, N]
             - "X": Node feature velocity of shape [B, N, node_dim] or [N, node_dim]
             - "F": Edge feature velocity of shape [B, N, N, edge_dim] or [N, N, edge_dim]
         """
-        # Handle single graph case
-        single = A.ndim == 2
-        if single:
-            A, X, F = A.unsqueeze(0), X.unsqueeze(0), F.unsqueeze(0)
+        # Sanity checks on input parameters
+        if t is None:
+            raise ValueError("t must be specified")
+        if not isinstance(A, torch.Tensor) or A.ndim not in (2, 3):
+            raise ValueError("A must have shape [B,N,N] or [N,N]")
+        for key, value in (("X", X), ("F", F)):
+            if key in self.matrix_properties:
+                if not isinstance(value, torch.Tensor):
+                    raise ValueError(f"{key} must be provided as a tensor")
+            elif value is not None:
+                raise ValueError(f"{key} is not enabled in matrix_properties")
+
+        # Unique graph case: no batches provided but a single graph is passed to forward method
+        single = A.ndim == 2 # The batch dimension is missing (single graph case)
+        if single: # Add the batch dimension
+            A = A.unsqueeze(0)
+            X = X.unsqueeze(0) if X is not None else None
+            F = F.unsqueeze(0) if F is not None else None
 
         # Mismatching dimensions or invalid shapes
         if A.ndim != 3 or A.shape[1] != A.shape[2]:
             raise ValueError("A must have shape [B,N,N] or [N,N]")
         batch, nodes, _ = A.shape
-        if X.shape != (batch, nodes, self.node_dim) or F.shape != (batch, nodes, nodes, self.edge_dim):
-            raise ValueError("X and F must match the graph dimensions and configured feature widths")
+        if X is not None and X.shape != (batch, nodes, self.node_dim):
+            raise ValueError("X must match the graph dimensions and node_dim")
+        if F is not None and F.shape != (batch, nodes, nodes, self.edge_dim):
+            raise ValueError("F must match the graph dimensions and edge_dim")
         t = torch.as_tensor(t, device=A.device, dtype=A.dtype)
         if t.ndim == 0:
             t = t.expand(batch)
@@ -334,8 +370,10 @@ class GraphVelocityField(nn.Module):
 
         # Encoding time and features
         time_embedding = self.time_encoder(t.unsqueeze(-1))
-        h = self.node_encoder(X) + time_embedding[:, None, :]
-        b = self.edge_encoder(torch.cat((F, A.unsqueeze(-1)), dim=-1))
+        h = (self.node_encoder(X) + time_embedding[:, None, :] if X is not None
+             else time_embedding[:, None, :].expand(-1, nodes, -1)) # Node encoder creates equal latent vectors for each node equal to the latent vector for the corresponding time 
+        pair_features = torch.cat((F, A.unsqueeze(-1)), dim=-1) if F is not None else A.unsqueeze(-1) # Stack together adjacency and edge features (when included)
+        b = self.edge_encoder(pair_features)
         b = b + time_embedding[:, None, None, :]
 
         # Hidden layers acting on graph embeddings
@@ -344,15 +382,17 @@ class GraphVelocityField(nn.Module):
 
         # Project back embeddings to original feature dimensions
         velocity_A = self.adjacency_head(b).squeeze(-1)
-        velocity_F = self.edge_head(b)
+
+        # Construct the output according to the included graph components
+        output = {"A": velocity_A}
+        if self.node_head is not None:
+            output["X"] = self.node_head(h)
+        if self.edge_head is not None:
+            output["F"] = self.edge_head(b)
 
         # Apply structural constraints while all outputs still have a batch axis
-        output = {
-            "A": velocity_A,
-            "X": self.node_head(h),
-            "F": velocity_F,
-        }
         output = process_velocity(output, self.matrix_properties)
+        
         return {key: value.squeeze(0) for key, value in output.items()} if single else output
 
     def embeddings_storage(self, n_sources: list[int], safety_factor: float = 3.0) -> int:
@@ -388,7 +428,7 @@ class GraphVelocityField(nn.Module):
         """
         # Assume activations use the model parameter dtype, as in current training.
         item_bytes = next(self.parameters()).element_size()
-        H = next(layer.out_features for layer in reversed(self.node_encoder) if isinstance(layer, nn.Linear)) # Hidden embedding dimension
+        H = self.hidden_dim
         n_edge_embeddings = sum(n * n for n in n_sources)
         n_node_embeddings = sum(n_sources)
         n_time_embeddings = len(n_sources)
@@ -397,8 +437,11 @@ class GraphVelocityField(nn.Module):
         # Encoder module embeddings sizes
         #--------------------------------------------------
         # Node embeddings
-        node_embeddings_encoder = n_node_embeddings * H # Final (after time summation)
-        node_embeddings_encoder += n_node_embeddings * sum(layer.out_features for layer in self.node_encoder if isinstance(layer, nn.Linear)) # Intermediate layers
+        # Without X, expanding the time embedding is a view, not a new allocation.
+        node_embeddings_encoder = 0
+        if self.node_encoder is not None:
+            node_embeddings_encoder = n_node_embeddings * H # Final (after time summation)
+            node_embeddings_encoder += n_node_embeddings * sum(layer.out_features for layer in self.node_encoder if isinstance(layer, nn.Linear)) # Intermediate layers
 
         # Edge embeddings
         edge_embeddings_encoder = n_edge_embeddings * H # Final (after time summation)
